@@ -1,0 +1,8 @@
+services:
+  todo:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8000"  # localhost only, not exposed to your network
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

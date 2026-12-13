@@ -1,0 +1,1820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board</title>
+<base target="_blank">
+<!-- shortcut: the markdown renderer and font load from a CDN, so offline notes show as plain text in the system font; vendor them into the image if that matters -->
+<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/inter@5/index.css">
+<style>
+  :root {
+    --ink: #2f3437; --ink-rgb: 47,52,55; --panel: #fff; --ring: rgba(15,15,15,.07); --shadow-rgb: 15,15,15;
+    --note-size: 14px; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  /* Notion's classic dark mode: graphite page, light ink */
+  :root[data-theme=dark] { --ink: #e6e6e4; --ink-rgb: 230,230,228; --panel: #3a3f42; --ring: rgba(255,255,255,.09); --shadow-rgb: 0,0,0; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    color: var(--ink); -webkit-font-smoothing: antialiased; transition: color .3s;
+    font: 15px/1.55 "Inter Variable", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  #board { position: fixed; inset: 0; background-color: var(--panel); transition: background-color .3s; }  /* pattern is set in applyView */
+  #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+
+  #edges { position: absolute; width: 1px; height: 1px; overflow: visible; }
+  #edges path { fill: none; stroke-linecap: round; }
+  #edges .line { stroke: var(--ink); stroke-opacity: .75; stroke-width: 2; transition: stroke-opacity .2s, stroke-width .2s; }
+  #edges .head { transition: fill-opacity .2s; }
+  #edges .head { fill: var(--ink); fill-opacity: .75; stroke: none; }
+  #edges .hit { stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: grab; }
+  #edges .hit:active { cursor: grabbing; }
+  #edges g:is(.hot, .selected) .line { stroke-opacity: 1; stroke-width: 2.4; }
+  #edges g:is(.hot, .selected) .head { fill-opacity: 1; }
+  #edges .ghost, #preview .line { stroke: var(--ink); stroke-opacity: .2; stroke-width: 2; }
+  #preview .head { fill-opacity: .2; }
+  #preview { pointer-events: none; }
+  /* the preview grows out of the selected note(s) each time it appears */
+  #preview .line { stroke-dasharray: 1; animation: draw .3s cubic-bezier(.25, .6, .3, 1) both; }
+  #preview .head { animation: fade .1s .22s both; }
+
+  /* edge-end handles sit in their own layer above the notes, so the whole grab circle is reachable */
+  #handles { position: absolute; width: 1px; height: 1px; overflow: visible; }
+  body.linking #handles { pointer-events: none; }  /* while E is held, don't block the preview from snapping to notes */
+  .handle { cursor: grab; }
+  .dragging .handle { cursor: grabbing; }
+  .handle .hit { fill: transparent; }
+  .handle .ring, .handle .dot { opacity: 0; scale: .3; transition: opacity .2s, scale .3s cubic-bezier(.2, .9, .3, 1.4); }
+  .handle .ring {
+    fill: var(--panel); stroke: var(--ink); stroke-opacity: .5; stroke-width: 1.6;
+    stroke-linecap: round; stroke-dasharray: 0 1;  /* zero-length dashes + round caps = evenly spaced dots */
+  }
+  .handle .dot { fill: var(--ink); }
+  .hot .handle .ring, .selected .handle .ring, .dragging .handle .ring { opacity: 1; scale: 1; animation: spin 10s linear infinite; }
+  .hot .handle .dot, .selected .handle .dot, .dragging .handle .dot { opacity: 1; scale: 1; }
+  .handle:hover .ring, .dragging .handle .ring { scale: 1.3; stroke-opacity: .9; }
+  .handle:hover .dot { scale: 1.3; }
+  @keyframes spin { to { rotate: 360deg; } }
+  .note.drop-target { outline: 1.5px dashed rgba(var(--ink-rgb),.45); outline-offset: 5px; }
+  /* a new edge fills in over its grey track, start to finish */
+  #edges .line.draw { stroke-dasharray: 1; animation: draw .4s cubic-bezier(.25, .6, .3, 1) both; }
+  #edges .head.draw { animation: fade .12s .28s both; }
+  @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  @keyframes fade { from { fill-opacity: 0; } }
+
+  .note {
+    position: absolute; padding: 14px 16px; background: var(--panel); border-radius: 6px; cursor: pointer; user-select: none;
+    box-shadow: 0 0 0 1px var(--ring), 0 2px 6px rgba(var(--shadow-rgb),.07);
+    transition: box-shadow .2s ease, background-color .25s ease;
+  }
+  .note:hover { box-shadow: 0 0 0 1.5px rgba(var(--ink-rgb),.25), 0 4px 12px rgba(var(--shadow-rgb),.09); }
+  .note.selected { box-shadow: 0 0 0 2px var(--ink), 0 6px 18px rgba(var(--shadow-rgb),.12); }
+  /* a coloured note's accent strip across the top */
+  .note::before {
+    content: ""; position: absolute; inset: 0 0 auto; height: 3px; border-radius: 6px 6px 0 0;
+    background: var(--strip, transparent); transition: background-color .25s; pointer-events: none;
+  }
+  .note .num {
+    position: absolute; top: 12px; right: 12px; font: var(--note-size)/1 var(--mono); color: rgba(var(--ink-rgb),.28);
+    pointer-events: none; user-select: none;
+  }
+  .note.empty .md::before { content: "Double-click to write"; color: rgba(var(--ink-rgb),.35); font-weight: 400; }
+  .note textarea {
+    display: block; width: 100%; border: 0; outline: none; resize: none; overflow: hidden; padding: 0; background: none;
+    color: inherit; font: var(--note-size)/1.6 var(--mono); user-select: text;
+    /* misspellings: a solid underline that gently pulses */
+    animation: typo-pulse 1.4s ease-in-out infinite alternate;
+  }
+  @property --typo { syntax: "<color>"; inherits: true; initial-value: #eb5757; }
+  @keyframes typo-pulse { to { --typo: rgba(235,87,87,.3); } }
+  .note textarea::spelling-error {
+    text-decoration: underline solid var(--typo); text-decoration-thickness: 2px; text-underline-offset: 3px;
+  }
+  .resize { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; opacity: 0; transition: opacity .15s; }
+  .resize::after {
+    content: ""; position: absolute; right: 5px; bottom: 5px; width: 6px; height: 6px;
+    border: solid rgba(var(--ink-rgb),.35); border-width: 0 2px 2px 0; border-bottom-right-radius: 2px;
+  }
+  .note:hover .resize { opacity: 1; }
+
+  .md { overflow-wrap: anywhere; font: var(--note-size)/1.6 var(--mono); }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md h1, .md h2, .md h3 { font-weight: 700; line-height: 1.3; margin: .7em 0 .3em; }
+  .md h1 { font-size: 1.4em; }
+  .md h2 { font-size: 1.2em; }
+  .md h3 { font-size: 1.05em; }
+  .md strong { font-weight: 700; }
+  .md p { margin: .25em 0; }
+  .md ul, .md ol { padding-left: calc(var(--indent, 2) * 1ch); margin: .25em 0; }  /* matches the editor's indent */
+  .md ul { list-style-type: "- "; }
+  .md li::marker { color: rgba(var(--ink-rgb),.6); }
+  .md a { color: inherit; text-decoration-color: rgba(var(--ink-rgb),.4); }
+  .md code { background: rgba(135,131,120,.15); color: #eb5757; border-radius: 4px; padding: .1em .3em; }
+  .md pre { background: rgba(var(--ink-rgb),.06); padding: 12px; border-radius: 4px; white-space: pre-wrap; }
+  .md pre code { background: none; color: inherit; padding: 0; }
+  .md blockquote { border-left: 3px solid currentColor; margin: .25em 0; padding-left: 14px; }
+  .md hr { border: 0; border-top: 1px solid rgba(var(--ink-rgb),.16); }
+
+  /* task boxes stay as [ ] / [x], like the markdown; click one to tick it */
+  .md .task {
+    display: inline-block; margin-right: .6ch; padding: 0 .1ch; border-radius: 3px; white-space: pre; cursor: pointer;
+    transition: background-color .15s;
+  }
+  .md .task:hover { background: rgba(var(--ink-rgb),.08); }
+  .md .task.ticked { animation: tick .3s cubic-bezier(.2, .9, .3, 1.5); }
+  @keyframes tick { from { scale: .7; } }
+  .md li:has(> .task[aria-checked=true], > p > .task[aria-checked=true]) { color: rgba(var(--ink-rgb),.45); text-decoration: line-through; }
+
+  #menu {
+    position: fixed; min-width: 180px; padding: 4px; background: var(--panel); border-radius: 6px; font-size: 14px;
+    box-shadow: var(--ring) 0 0 0 1px, rgba(var(--shadow-rgb),.1) 0 3px 6px, rgba(var(--shadow-rgb),.2) 0 9px 24px;
+    transform-origin: top left; animation: pop .16s cubic-bezier(.2, .9, .3, 1.15);
+  }
+  @keyframes pop { from { opacity: 0; transform: scale(.92) translateY(-4px); } }
+  #menu { min-width: 210px; }
+  #menu .item {
+    display: flex; align-items: center; gap: 28px; width: 100%; padding: 5px 10px; border: 0; border-radius: 4px; background: none;
+    text-align: left; font: inherit; color: inherit; cursor: pointer;
+  }
+  /* shortcut hints sit at the right of menu rows, like Spotify's */
+  kbd { margin-left: auto; font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1; color: rgba(var(--ink-rgb),.45); letter-spacing: .02em; }
+  #menu .item:hover, #menu .item:focus-visible { background: rgba(var(--ink-rgb),.08); outline: none; }
+  #menu .item.danger { color: #eb5757; }
+  #menu .label { display: flex; padding: 6px 10px 2px; font-size: 12px; font-weight: 500; color: rgba(var(--ink-rgb),.55); }
+  .swatches { display: grid; grid-template-columns: repeat(5, 22px); gap: 7px; padding: 6px 10px 8px; }
+  .swatch {
+    width: 22px; height: 22px; padding: 0; border: 1px solid var(--ring); border-radius: 50%; cursor: pointer;
+    transition: scale .15s cubic-bezier(.2, .9, .3, 1.4), box-shadow .15s;
+  }
+  .swatch:hover { scale: 1.15; }
+  .swatch:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px rgba(var(--ink-rgb),.4); }
+  .swatch.current { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px var(--ink); }
+  #menu hr { margin: 4px 0; border: 0; border-top: 1px solid rgba(var(--ink-rgb),.09); }
+  #confirm, #keys, #graph {
+    width: 300px; padding: 0; border: 0; background: var(--panel); border-radius: 10px; color: inherit; transform-origin: center;
+    box-shadow: var(--ring) 0 0 0 1px, rgba(var(--shadow-rgb),.1) 0 5px 10px, rgba(var(--shadow-rgb),.2) 0 15px 40px;
+    animation: pop .16s cubic-bezier(.2, .9, .3, 1.15);
+  }
+  #keys { width: 420px; max-height: calc(100vh - 80px); }
+  #keys .body, #graph .body { padding: 20px 22px 18px; }
+  #keys header, #graph header { display: flex; align-items: center; margin-bottom: 6px; }
+  #keys h2, #graph h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  #keys .close, #graph .close { margin-left: auto; width: 26px; height: 26px; border: 0; border-radius: 6px; background: none; color: inherit; font-size: 18px; line-height: 1; cursor: pointer; }
+  #keys:focus { outline: none; }
+  #keys .close:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.4); }
+  #keys .close:hover, #graph .close:hover { background: rgba(var(--ink-rgb),.08); }
+  #keys h3 { margin: 16px 0 4px; font-size: 12px; font-weight: 500; color: rgba(var(--ink-rgb),.55); }
+  #keys .row { display: flex; align-items: center; gap: 6px; padding: 5px 0; font-size: 13.5px; border-bottom: 1px solid rgba(var(--ink-rgb),.06); }
+  #keys .row span { margin-right: auto; }
+  #keys kbd { margin: 0; padding: 3px 6px; border-radius: 4px; background: rgba(var(--ink-rgb),.07); color: rgba(var(--ink-rgb),.75); }
+  #keys p { margin: 14px 0 0; font-size: 12px; color: rgba(var(--ink-rgb),.5); }
+  #keys::backdrop { background: rgba(var(--shadow-rgb),.25); animation: fadein .16s; }
+  #confirm::backdrop, #graph::backdrop { background: rgba(var(--shadow-rgb),.25); animation: fadein .16s; }
+  #graph { width: 520px; }
+  #graph:focus { outline: none; }
+  #graph p { margin: 0 0 10px; font-size: 12.5px; color: rgba(var(--ink-rgb),.6); }
+  #graph textarea {
+    display: block; box-sizing: border-box; width: 100%; height: 220px; margin: 0 0 10px; padding: 10px 12px; resize: vertical;
+    border: 0; border-radius: 8px; background: rgba(var(--ink-rgb),.05); color: inherit; font: 12px/1.5 var(--mono); outline: none;
+  }
+  #graph textarea:focus { box-shadow: inset 0 0 0 1.5px rgba(var(--ink-rgb),.25); }
+  #graph-summary { min-height: 1.5em; }
+  #graph-summary.error, #graph-summary .warn { color: #eb5757; }
+  #graph .actions { display: flex; gap: 8px; justify-content: flex-end; }
+  #graph .actions button { height: 32px; padding: 0 16px; border: 0; border-radius: 6px; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+  #graph .cancel { background: rgba(var(--ink-rgb),.06); color: inherit; }
+  #graph .apply { background: var(--ink); color: var(--panel); }
+  #graph .apply:disabled { opacity: .35; cursor: default; }
+  #graph button:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.5); outline-offset: 2px; }
+  @keyframes fadein { from { opacity: 0; } }
+  #confirm .body { padding: 22px 20px 18px; text-align: center; }
+  #confirm h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  #confirm p { margin: 0 0 18px; font-size: 13px; color: rgba(var(--ink-rgb),.6); }
+  #confirm .actions { display: flex; gap: 8px; }
+  #confirm button { flex: 1; height: 32px; border: 0; border-radius: 6px; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; transition: background .12s; }
+  #confirm .cancel { background: rgba(var(--ink-rgb),.06); color: inherit; }
+  #confirm .cancel:hover { background: rgba(var(--ink-rgb),.12); }
+  #confirm .danger { background: #eb5757; color: white; }
+  #confirm .danger:hover { background: #d94848; }
+  #confirm button:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.5); outline-offset: 2px; }
+
+  /* board settings: a burger button in the corner that opens a small panel */
+  #settings-btn {
+    position: fixed; right: 20px; bottom: 20px; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 10px;
+    display: grid; place-content: center; gap: 4px; background: var(--panel); cursor: pointer;
+    box-shadow: 0 0 0 1px var(--ring), 0 2px 8px rgba(var(--shadow-rgb),.1); transition: box-shadow .2s, scale .15s;
+  }
+  #settings-btn:hover { box-shadow: 0 0 0 1px var(--ring), 0 4px 14px rgba(var(--shadow-rgb),.14); }
+  #settings-btn:active { scale: .93; }
+  #settings-btn:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.4); outline-offset: 2px; }
+  #settings-btn i { display: block; width: 16px; height: 1.75px; border-radius: 2px; background: var(--ink); transition: transform .35s cubic-bezier(.2, .9, .3, 1.25), opacity .2s; }
+  #settings-btn[aria-expanded=true] i:nth-child(1) { transform: translateY(5.75px) rotate(45deg); }
+  #settings-btn[aria-expanded=true] i:nth-child(2) { opacity: 0; transform: scaleX(.2); }
+  #settings-btn[aria-expanded=true] i:nth-child(3) { transform: translateY(-5.75px) rotate(-45deg); }
+  #settings {
+    position: fixed; right: 20px; bottom: 72px; width: 250px; max-height: calc(100vh - 92px); overflow-y: auto; padding: 16px; background: var(--panel); border-radius: 12px; font-size: 14px;
+    box-shadow: var(--ring) 0 0 0 1px, rgba(var(--shadow-rgb),.1) 0 3px 6px, rgba(var(--shadow-rgb),.18) 0 12px 32px;
+    transform-origin: bottom right; opacity: 0; scale: .88; translate: 0 10px; visibility: hidden;
+    transition: opacity .2s, scale .35s cubic-bezier(.2, .9, .3, 1.15), translate .35s cubic-bezier(.2, .9, .3, 1.15), visibility 0s .35s;
+  }
+  #settings.open { opacity: 1; scale: 1; translate: 0 0; visibility: visible; transition-delay: 0s; }
+  #settings section { opacity: 0; translate: 0 6px; transition: opacity .25s, translate .35s cubic-bezier(.2, .9, .3, 1.15); }
+  #settings.open section { opacity: 1; translate: 0 0; }
+  #settings.open section:nth-child(2) { transition-delay: .04s; }
+  #settings.open section:nth-child(3) { transition-delay: .08s; }
+  #settings.open section:nth-child(4) { transition-delay: .12s; }
+  #settings.open section:nth-child(5) { transition-delay: .16s; }
+  #settings.open section:nth-child(6) { transition-delay: .2s; }
+  #settings.open section:nth-child(7) { transition-delay: .24s; }
+  #settings.open section:nth-child(8) { transition-delay: .28s; }
+  #settings.open section:nth-child(9) { transition-delay: .32s; }
+  #settings.open section:nth-child(10) { transition-delay: .36s; }
+  #settings .item {
+    display: flex; width: 100%; padding: 6px 8px; margin: 0 -8px; width: calc(100% + 16px); border: 0; border-radius: 6px; background: none;
+    font: inherit; font-size: 13px; color: inherit; text-align: left; cursor: pointer;
+  }
+  #settings .item:hover, #settings .item:focus-visible { background: rgba(var(--ink-rgb),.07); outline: none; }
+  #settings section + section { margin-top: 16px; }
+  #settings h3 { display: flex; margin: 0 0 8px; font-size: 12px; font-weight: 500; color: rgba(var(--ink-rgb),.55); }
+  #settings .swatches { padding: 0; }
+  .tiles, .segmented { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .tiles { gap: 8px; }
+  .tile { padding: 0; border: 0; background: none; font: inherit; font-size: 12px; color: rgba(var(--ink-rgb),.65); cursor: pointer; }
+  .tile span {
+    display: block; height: 44px; margin-bottom: 5px; border-radius: 8px;
+    box-shadow: 0 0 0 1px var(--ring); transition: box-shadow .15s, scale .15s cubic-bezier(.2, .9, .3, 1.4);
+  }
+  .tile:hover span { scale: 1.04; }
+  .tile.current { color: var(--ink); }
+  .tile.current span { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px var(--ink); }
+  .segmented { padding: 3px; border-radius: 8px; background: rgba(var(--ink-rgb),.06); }
+  .segmented button {
+    height: 30px; border: 0; border-radius: 6px; background: none; font-family: var(--mono); color: rgba(var(--ink-rgb),.55); cursor: pointer;
+    transition: background-color .2s, color .2s, box-shadow .2s;
+  }
+  .segmented button.current { background: var(--panel); color: var(--ink); box-shadow: 0 1px 3px rgba(var(--shadow-rgb),.12); }
+  .tile:focus-visible, .segmented button:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.4); outline-offset: 2px; }
+
+  /* ---------- power mode ---------- */
+  #cmd {
+    position: fixed; top: 18px; left: 50%; translate: -50% 0; width: min(540px, calc(100vw - 40px)); z-index: 4;
+    background: var(--panel); border-radius: 12px; overflow: hidden;
+    box-shadow: var(--ring) 0 0 0 1px, rgba(var(--shadow-rgb),.1) 0 3px 6px, rgba(var(--shadow-rgb),.2) 0 12px 32px;
+    transform-origin: top center; animation: pop .18s cubic-bezier(.2, .9, .3, 1.15);
+  }
+  #cmd .bar { display: flex; align-items: center; gap: 6px; padding: 12px 16px; font: 15px var(--mono); }
+  #cmd .colon { color: rgba(var(--ink-rgb),.4); }
+  #cmd input { flex: 1; border: 0; outline: none; background: none; color: inherit; font: inherit; padding: 0; }
+  #cmd-error { padding: 0 16px 10px; font-size: 13px; color: #eb5757; }
+  #cmd-error:empty { display: none; }
+  #cmd ul { list-style: none; margin: 0; padding: 4px; border-top: 1px solid rgba(var(--ink-rgb),.07); }
+  #cmd ul:empty { display: none; }
+  #cmd li { display: flex; align-items: baseline; gap: 10px; padding: 6px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  #cmd li.active { background: rgba(var(--ink-rgb),.07); }
+  #cmd li b { font: 500 13px var(--mono); }
+  #cmd li i { font: normal 12.5px var(--mono); color: rgba(var(--ink-rgb),.45); }
+  #cmd li span { margin-left: auto; color: rgba(var(--ink-rgb),.55); }
+
+  /* the status line: which mode the keyboard is in, like Helix's */
+  #status {
+    position: fixed; left: 20px; bottom: 20px; display: flex; align-items: center; gap: 10px; font: 12px var(--mono);
+    opacity: 0; translate: 0 10px; pointer-events: none; transition: opacity .3s, translate .45s cubic-bezier(.2, .9, .3, 1.3);
+  }
+  body.power #status, #status.flash { opacity: 1; translate: 0 0; }
+  body:not(.power) #status.flash .mode { display: none; }
+  #status .mode {
+    padding: 5px 9px; border-radius: 6px; background: var(--ink); color: var(--panel); font-weight: 700; letter-spacing: .06em;
+    transition: background-color .2s, color .2s, box-shadow .2s;
+  }
+  #status .mode.ins { background: var(--panel); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--ink); }
+  #status .info { color: rgba(var(--ink-rgb),.6); }
+
+  /* traverse: numbered badges on the selected note's edges */
+  .traverse { pointer-events: none; }
+  .traverse circle { fill: var(--panel); stroke: rgba(var(--ink-rgb),.45); stroke-width: 1.5; transition: fill .15s, stroke .15s; }
+  .traverse text { font: 700 12px var(--mono); fill: var(--ink); transition: fill .15s; }
+  .traverse g > g { animation: badge .3s cubic-bezier(.2, .9, .3, 1.5) both; }
+  .traverse .picked circle { fill: var(--ink); stroke: var(--ink); }
+  .traverse .picked .n { fill: var(--panel); }
+  .traverse .peek { font-weight: 500; opacity: .62; paint-order: stroke; stroke: var(--panel); stroke-width: 5px; stroke-linejoin: round; transition: opacity .15s; }
+  .traverse .picked .peek { opacity: 1; font-weight: 700; }
+  @keyframes badge { from { scale: 0; } }
+  #edges g.picked .line { stroke-opacity: 1; stroke-width: 3; }
+  #edges g.picked .head { fill-opacity: 1; }
+
+  @media (prefers-reduced-motion: reduce) {
+    #cmd, .traverse g > g { animation: none; }
+    #menu, #confirm, #confirm::backdrop, #edges .draw, #preview path, .handle .ring, .note textarea, .md .task { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div id="board"><div id="world"><svg id="edges"><g id="preview" display="none"></g></svg><svg id="handles"></svg></div></div>
+<div id="menu" role="menu" hidden></div>
+<div id="cmd" hidden><div class="bar"><span class="colon">:</span><input id="cmd-input" autocomplete="off" spellcheck="false" aria-label="Command" aria-controls="cmd-list"></div><div id="cmd-error" role="alert"></div><ul id="cmd-list" role="listbox"></ul></div>
+<div id="status" aria-live="polite"><span class="mode">NOR</span><span class="info"></span></div>
+<button id="settings-btn" aria-label="Board settings" title="Board settings  M" aria-expanded="false" aria-controls="settings"><i></i><i></i><i></i></button>
+<div id="settings" role="dialog" aria-label="Board settings">
+  <section><h3>Mode <kbd>V</kbd></h3><div class="segmented" id="set-mode" style="grid-template-columns: repeat(2, 1fr)"></div></section>
+  <section><h3>Theme <kbd>T</kbd></h3><div class="segmented" id="set-theme"></div></section>
+  <section><h3>Background <kbd>B</kbd></h3><div class="swatches" id="set-bg"></div></section>
+  <section><h3>Pattern <kbd>P</kbd></h3><div class="tiles" id="set-pattern"></div></section>
+  <section><h3>Note colour <kbd>C</kbd></h3><div class="swatches" id="set-tint"></div></section>
+  <section><h3>Text size <kbd>S</kbd></h3><div class="segmented" id="set-size"></div></section>
+  <section><h3>Indent <kbd>I</kbd></h3><div class="segmented" id="set-indent" style="grid-template-columns: repeat(2, 1fr)"></div></section>
+  <section><button class="item" id="export-graph" title="Copies the board as JSON, ready to paste into an LLM">Export graph <kbd>X</kbd></button><button class="item" id="import-graph">Import graph… <kbd>G</kbd></button></section>
+  <section><button class="item" id="show-keys">Keyboard shortcuts <kbd>⌘/</kbd></button><button class="item" id="fullscreen" title="Full screen, where the board gets shortcuts the browser would otherwise take. Hold Esc to leave.">Override browser shortcuts <kbd>F</kbd></button></section>
+</div>
+<dialog id="keys" aria-labelledby="keys-title" tabindex="-1"><div class="body"><header><h2 id="keys-title">Keyboard shortcuts</h2><button class="close" aria-label="Close">×</button></header><div id="keys-list"></div><p>Keys shown in a menu work while that menu is open; keys in the board settings panel work while it's open.</p></div></dialog>
+<dialog id="graph" aria-labelledby="graph-title" tabindex="-1"><div class="body">
+  <header><h2 id="graph-title">Import graph</h2><button class="close" aria-label="Close">×</button></header>
+  <p>Paste the JSON an LLM sent back from Export graph. It replaces the board's notes and links; ⌘Z undoes it.</p>
+  <textarea id="graph-text" spellcheck="false" aria-label="Graph JSON" placeholder='{ "notes": [ … ], "links": [ … ] }'></textarea>
+  <p id="graph-summary" aria-live="polite"></p>
+  <div class="actions"><button type="button" class="cancel">Cancel</button><button type="button" class="apply" disabled>Apply</button></div>
+</div></dialog>
+<dialog id="confirm">
+  <div class="body">
+    <h2 id="confirm-title"></h2>
+    <p>This can't be undone.</p>
+    <div class="actions"><button type="button" class="cancel" value="cancel">Cancel</button><button type="button" class="danger" value="delete" autofocus>Delete</button></div>
+  </div>
+</dialog>
+<script>
+  const boardEl = document.getElementById("board"), world = document.getElementById("world"),
+        edgesEl = document.getElementById("edges"), menu = document.getElementById("menu"),
+        preview = document.getElementById("preview"), handlesEl = document.getElementById("handles"), confirmEl = document.getElementById("confirm");
+  const MIN_W = 140, MIN_H = 60, SIZE = 240, GAP = 6, FAN = 9;  // FAN: space between edge ends on one side
+  let board = { notes: [], edges: [], view: { x: 0, y: 0, z: 1 } };
+  // Note colours: [light background, dark background, light strip, dark strip].
+  // Light: Notion's pastels, with a stronger strip of the same hue across the top.
+  // Dark: notes stay graphite with a faint wash of the hue (17% of the light strip), and a pastel strip.
+  const TINTS = {
+    default: ["#ffffff", "#3a3f42"],
+    gray:   ["#f1f1ef", "#515557", "#c4c3be", "#dcdbd7"], brown:  ["#f4eeee", "#545353", "#d3b6a6", "#e8d9d0"],
+    orange: ["#fbecdd", "#59524c", "#f1b07a", "#f6d4b5"], yellow: ["#fbf3db", "#585749", "#e9cc6a", "#f3e4ab"],
+    green:  ["#edf3ec", "#4b5650", "#9cc994", "#cde3c8"], blue:   ["#e7f3f8", "#48555c", "#8dbfdd", "#c2dcec"],
+    purple: ["#f6f3f9", "#50505c", "#b9a3dc", "#dbcfec"], pink:   ["#faf1f5", "#575057", "#e6a1bf", "#f0cadb"],
+    red:    ["#fdebec", "#584f51", "#ea9b9b", "#f3c4c4"],
+  };
+  const strip = name => TINTS[name]?.[2 + dark()] || "transparent";
+  // the colour that stands for a tint in the swatches: in dark mode the wash is too faint to tell apart, so the strip
+  const swatchColour = name => dark() && name !== "default" ? strip(name) : tint(name);
+  function paint(el, name) {
+    el.style.backgroundColor = tint(name);
+    el.style.setProperty("--strip", strip(name));
+  }
+  // board backgrounds: [light, dark, dark name]
+  const BGS = { White: ["#ffffff", "#2f3437", "Graphite"], Warm: ["#fbfaf8", "#33302d", "Umber"], Paper: ["#f7f6f3", "#25292b", "Night"],
+                Mist: ["#f3f5f7", "#2b3139", "Slate"], Sage: ["#f3f6f2", "#2b322e", "Moss"] };
+  const PATTERNS = ["dots", "squares", "blank"], SIZES = { S: 13, M: 14, L: 16 };
+  const settings = () => {
+    const st = { mode: "normal", theme: "light", bg: "White", pattern: "dots", tint: "default", size: "14", indent: "2", ...board.settings };
+    if (st.bg.startsWith("#")) st.bg = Object.keys(BGS).find(k => BGS[k][0] === st.bg) || "White";  // older boards saved the colour itself
+    return st;
+  };
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  const dark = () => settings().theme === "dark" || (settings().theme === "system" && systemDark.matches);
+  const tint = name => TINTS[name]?.[+dark()] || TINTS.default[+dark()];
+  let selection = new Set(), selectedEdges = new Set(), eHeld = false;  // selected note ids, or selected edges
+  let traverse = null, count = "", pending = null;  // power mode: edges being traversed; a typed count, like vim's 5j;
+                                                    // s, c or cc waiting for a direction: { key, n }
+  const recent = [];  // notes selected on their own, latest last: deleting a note goes back to the one before
+  let els = {}, saveTimer, menuTimer, menuWasOpen = false, mouse = null, linkFrom = [], pendingDelete = null;
+  let endDrag = null;  // { edge, end, rect, anchor } while an edge's end handle is being dragged
+  const paths = {}, bends = {}, fresh = new Set();  // edge key -> svg elements, temporary bend, edges to animate in
+
+  // raw HTML in a note is shown as text; task-list boxes are clickable
+  const escape = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  window.marked?.use({ renderer: {
+    html: ({ text }) => escape(text),
+    checkbox: ({ checked }) => `<span class="task" role="checkbox" aria-checked="${!!checked}">[${checked ? "x" : " "}]</span>`,
+  } });
+  const toHtml = text => window.marked ? marked.parse(text) : escape(text);
+
+  const send = () => { saveTimer = null; fetch("/api/board", { method: "PUT", body: JSON.stringify(board), keepalive: true }); };
+  const persist = () => { clearTimeout(saveTimer); saveTimer = setTimeout(send, 300); };
+  const save = () => { record(); persist(); };
+
+  // ---------- undo ----------
+  // Every save compares the notes and edges with the last state. Changes less than 0.8s apart (typing, say)
+  // make one undo step.
+  const undoState = { undo: [], redo: [], last: null, at: 0 };
+  const snapshot = () => JSON.stringify({ notes: board.notes, edges: board.edges });
+  function record() {
+    const now = snapshot(), t = performance.now();
+    if (undoState.last === null || now === undoState.last) { undoState.last = now; return; }
+    if (t - undoState.at > 800) { undoState.undo.push(undoState.last); undoState.undo.splice(0, undoState.undo.length - 200); }
+    undoState.redo = [];
+    undoState.last = now;
+    undoState.at = t;
+  }
+  function undo(redo) {
+    const [from, to] = redo ? [undoState.redo, undoState.undo] : [undoState.undo, undoState.redo];
+    if (!from.length) return flash(redo ? "Nothing to redo" : "Nothing to undo");
+    to.push(undoState.last);
+    undoState.last = from.pop();
+    undoState.at = 0;  // the next change starts a new step
+    ({ notes: board.notes, edges: board.edges } = JSON.parse(undoState.last));
+    // edges are rebuilt from scratch: their handlers hold the old edge arrays
+    for (const key in paths) { paths[key].g.remove(); paths[key].hg.remove(); delete paths[key]; }
+    traverse = null; traverseLayer.remove();
+    render(); select(); persist();  // render first: drawing edges needs the new notes
+    flash(redo ? "Redone" : "Undone");
+  }
+  addEventListener("pagehide", () => saveTimer && send());
+
+  const toWorld = e => ({ x: (e.clientX - board.view.x) / board.view.z, y: (e.clientY - board.view.y) / board.view.z });
+  const rectOf = el => ({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight });
+  const svg = (tag, attrs) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    return el;
+  };
+
+  // follow the mouse until release; onMove gets the drag distance in world units
+  function track(e, onMove, onUp) {
+    const sx = e.clientX, sy = e.clientY, z = board.view.z;
+    const move = e => onMove((e.clientX - sx) / z, (e.clientY - sy) / z, e);
+    const up = e => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); onUp?.(e); };
+    addEventListener("mousemove", move);
+    addEventListener("mouseup", up);
+  }
+
+  // The pattern zooms with the board like an image, so dots never slide against the notes. To keep about the
+  // same density at every zoom, a finer layer fades in between the dots as they spread apart, and the coarse
+  // layer takes over from it when they've doubled.
+  function pattern(name, z = 1) {
+    const d = dark(), c = a => d ? `rgba(255,255,255,${a})` : `rgba(47,52,55,${a})`;
+    const s = 24 * z / 2 ** Math.floor(Math.log2(2 * z)), f = s / 12 - 1;  // s: fine spacing on screen, 12..24; f: its fade-in, 0..1
+    const layer = name === "dots" ? a => `radial-gradient(circle at 1.5px 1.5px, ${c(a)} 1px, transparent 1.5px)`
+      : name === "squares" ? a => `linear-gradient(to right, ${c(a)} 1px, transparent 1px), linear-gradient(to bottom, ${c(a)} 1px, transparent 1px)` : null;
+    if (!layer) return { image: "none", size: "auto", off: 0 };
+    const alpha = name === "dots" ? (d ? .17 : .21) : (d ? .07 : .1), n = name === "dots" ? 1 : 2;
+    const sizes = [...Array(n).fill(`${2 * s}px ${2 * s}px`), ...Array(n).fill(`${s}px ${s}px`)];
+    return { image: `${layer(alpha)}, ${layer(alpha * f)}`, size: sizes.join(", "), off: name === "dots" ? 1.5 : 0 };
+  }
+  function applyView() {
+    const { x, y, z } = board.view, pt = pattern(settings().pattern, z);
+    world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
+    boardEl.style.backgroundImage = pt.image;
+    boardEl.style.backgroundSize = pt.size;
+    boardEl.style.backgroundPosition = `${x - pt.off}px ${y - pt.off}px`;
+  }
+
+  // select some notes (by id) or some edges; selecting one kind clears the other
+  function select(ids = [], edges = []) {
+    selection = new Set(ids);
+    selectedEdges = new Set(edges);
+    if (ids.length === 1 && recent.at(-1) !== ids[0]) { recent.push(ids[0]); recent.splice(0, recent.length - 50); }
+    for (const k in els) els[k].classList.toggle("selected", selection.has(k));
+    for (const e of selectedEdges) { const p = paths[e[0] + "|" + e[1]]; if (p) handlesEl.append(p.hg); }  // their ends go on top
+    drawEdges(); status();
+  }
+  const selectedNotes = () => board.notes.filter(n => selection.has(n.id));
+
+  // hold E to link: a preview grows from the selected note(s) to the cursor, and clicking a note links to it
+  function holdE(on) {
+    if (eHeld === on) return;
+    eHeld = on;
+    document.body.classList.toggle("linking", on);
+    drawEdges();
+  }
+  addEventListener("keyup", e => { if (e.key === "e" || e.key === "E" || e.key === "Meta") holdE(false); });
+  addEventListener("blur", () => holdE(false));
+
+  // ---------- edges ----------
+  // An edge end sits on a side of its note: { s: "l" | "r" | "t" | "b", t: 0..1 along that side }.
+  // Ends the user hasn't placed use the middle of the sides facing each other.
+  const SIDES = { l: [-1, 0], r: [1, 0], t: [0, -1], b: [0, 1] };
+  function sidePoint(R, { s, t }) {
+    const [nx, ny] = SIDES[s];
+    return [nx ? R.x + (nx > 0 ? R.w : 0) : R.x + t * R.w, ny ? R.y + (ny > 0 ? R.h : 0) : R.y + t * R.h, nx, ny];
+  }
+  function autoAnchors(A, B) {
+    const dx = B.x + B.w / 2 - A.x - A.w / 2, dy = B.y + B.h / 2 - A.y - A.h / 2;
+    const [s1, s2] = Math.abs(dx) - (A.w + B.w) / 2 >= Math.abs(dy) - (A.h + B.h) / 2
+      ? (dx >= 0 ? "rl" : "lr") : (dy >= 0 ? "bt" : "tb");
+    return [{ s: s1, t: .5 }, { s: s2, t: .5 }];
+  }
+  // nearest spot on the edge of rect R to point p, kept clear of the rounded corners
+  function project(R, p) {
+    const x = Math.min(Math.max(p.x, R.x), R.x + R.w), y = Math.min(Math.max(p.y, R.y), R.y + R.h);
+    const d = { l: x - R.x, r: R.x + R.w - x, t: y - R.y, b: R.y + R.h - y };
+    const s = Object.keys(d).reduce((a, b) => d[a] <= d[b] ? a : b), vertical = s === "l" || s === "r";
+    const len = vertical ? R.h : R.w, along = vertical ? y - R.y : x - R.x;
+    return { s, t: Math.min(1 - 10 / len, Math.max(10 / len, along / len)) };
+  }
+
+  // Ends the user hasn't placed go on the sides facing each other. Incoming ends take the side's middle;
+  // outgoing ends on the same side sit just beside it, working outwards, ordered by where they head so they don't cross.
+  // items: { from, A, B, an: [fromEnd, toEnd] }; the missing ends are filled in
+  // Ends on the same side of a note, outgoing and incoming alike, spread out about the side's centre, ordered by
+  // where the other note is so the lines don't cross. Ends placed by hand stay put.
+  function placeEnds(items) {
+    const groups = {};
+    for (const it of items) {
+      const auto = autoAnchors(it.A, it.B);
+      for (const e of [0, 1]) {
+        if (it.an[e]) continue;
+        it.an[e] = { ...auto[e] };
+        const R = e ? it.B : it.A, O = e ? it.A : it.B, id = e ? it.to : it.from;
+        if (!R.w || !id) continue;  // an end over empty space (being dragged, or the preview's cursor end)
+        const v = it.an[e].s === "l" || it.an[e].s === "r";
+        const u = v ? O.y + O.h / 2 - R.y - R.h / 2 : O.x + O.w / 2 - R.x - R.w / 2;
+        (groups[id + it.an[e].s] ||= []).push({ an: it.an[e], u, len: v ? R.h : R.w, head: e });
+      }
+    }
+    for (const g of Object.values(groups)) {
+      g.sort((a, b) => a.u - b.u);
+      const len = g[0].len, step = (g.some(x => x.head) ? 12 : FAN) / len;  // arrowheads need a little more room
+      const at = t => Math.min(1 - 10 / len, Math.max(10 / len, t));
+      g.forEach((x, i) => x.an.t = at(.5 + step * (i - (g.length - 1) / 2)));
+    }
+    return items;
+  }
+  // while E is held: an edge from each selected note to the note under the cursor (or the cursor itself)
+  function previewItems() {
+    if (!eHeld || !mouse || mouse.buttons) return [];
+    // a selected note is never the target (the cursor usually still sits on the note just cmd-clicked)
+    let over = mouse.target?.closest?.(".note"), overId = over && Object.keys(els).find(k => els[k] === over);
+    if (selection.has(overId)) over = overId = null;
+    let from = [...selection].filter(id => els[id] && !els[id].contains(mouse.target));
+    if (overId) from = from.filter(id => !board.edges.some(e => e.includes(id) && e.includes(overId)));  // already linked: no new edge
+    const to = over ? rectOf(over) : { ...toWorld(mouse), w: 0, h: 0 };
+    return from.map(id => ({ from: id, to: overId, A: rectOf(els[id]), B: to, an: [null, null], preview: true }));
+  }
+  function edgeItems() {
+    return board.edges.map(edge => {
+      const rects = [rectOf(els[edge[0]]), rectOf(els[edge[1]])], an = [edge[2], edge[3]];
+      if (endDrag?.edge === edge) { rects[endDrag.end] = endDrag.rect; an[endDrag.end] = endDrag.anchor; }
+      return { edge, from: edge[0], to: edge[1], A: rects[0], B: rects[1], an };
+    });
+  }
+
+  // the two end points of an edge from rect A to rect B (either may be a point, w = h = 0): [x, y, normal x, normal y]
+  function endPoints(A, B, anA, anB) {
+    const auto = autoAnchors(A, B), p1 = sidePoint(A, anA || auto[0]), p2 = sidePoint(B, anB || auto[1]);
+    if (B.w) { p2[0] += p2[2] * GAP; p2[1] += p2[3] * GAP; }
+    return [p1, p2];
+  }
+  // A bend only moves the control points, so both ends stay put.
+  function curve([x1, y1, n1x, n1y], [x2, y2, n2x, n2y], bend) {
+    const k = Math.max(30, Math.hypot(x2 - x1, y2 - y1) / 2), ox = bend?.x || 0, oy = bend?.y || 0;
+    const c1x = x1 + n1x * k + ox, c1y = y1 + n1y * k + oy, c2x = x2 + n2x * k + ox, c2y = y2 + n2y * k + oy;
+    const a = Math.atan2(y2 - c2y, x2 - c2x), cos = Math.cos(a), sin = Math.sin(a);
+    const ex = x2 - 4 * cos, ey = y2 - 4 * sin;  // stop the line inside the arrowhead so its round cap doesn't blunt the tip
+    return {
+      d: `M${x1},${y1} C${c1x},${c1y} ${c2x},${c2y} ${ex},${ey}`,
+      head: `M${x2},${y2} L${x2 - 10 * cos + 5 * sin},${y2 - 10 * sin - 5 * cos} L${x2 - 10 * cos - 5 * sin},${y2 - 10 * sin + 5 * cos}Z`,
+      ends: [[x1 + n1x * 3, y1 + n1y * 3], [x2, y2]],
+      bz: [x1, y1, c1x, c1y, c2x, c2y, ex, ey],
+    };
+  }
+
+  // Edge ends glide to new spots instead of jumping. They're eased relative to their note, so dragging a note
+  // never makes them lag behind it.
+  const shown = {};  // edge key -> eased [x, y, nx, ny] of each end, relative to its note
+  let easing = false, easeFrame = 0;
+  function eased(key, i, R, p, snap) {
+    const want = [p[0] - R.x, p[1] - R.y, p[2], p[3]], cur = (shown[key] ||= [])[i];
+    if (!cur || snap) { shown[key][i] = want; return p; }
+    for (let j = 0; j < 4; j++) {
+      const d = want[j] - cur[j];
+      if (Math.abs(d) > (j < 2 ? .2 : .002)) { cur[j] += d * .22; easing = true; } else cur[j] = want[j];
+    }
+    return [R.x + cur[0], R.y + cur[1], cur[2], cur[3]];
+  }
+
+  function drawEdges() {
+    const live = new Set(), items = placeEnds([...edgeItems(), ...previewItems()]);
+    // edge-end handles grow and shrink with zoom, but only within limits, so they stay easy to grab
+    const z = board.view.z, hs = Math.min(1.5, Math.max(.75, z)) / z;
+    easing = false;
+    for (const { edge, A, B, an } of items.filter(it => !it.preview)) {
+      const [a, b] = edge, key = a + "|" + b;
+      live.add(key);
+      let p = paths[key];
+      if (!p) {
+        const isNew = fresh.delete(key);
+        p = paths[key] = {
+          g: svg("g"),
+          ghost: isNew ? svg("path", { class: "ghost" }) : null,
+          line: svg("path", { class: isNew ? "line draw" : "line", pathLength: 1 }),
+          head: svg("path", { class: isNew ? "head draw" : "head" }),
+          hit: svg("path", { class: "hit" }),
+          hg: svg("g"),
+          ends: [0, 1].map(() => {
+            const h = svg("g", { class: "handle" });
+            h.append(svg("circle", { class: "hit", r: 14 }), svg("circle", { class: "ring", r: 9, pathLength: 18 }), svg("circle", { class: "dot", r: 3 }));
+            return h;
+          }),
+        };
+        p.ends.forEach((h, i) => h.onmousedown = e => dragEnd(e, edge, i));
+        // hovering the line or either handle lights up both
+        for (const el of [p.g, p.hg]) {
+          el.onmouseenter = () => {
+            p.g.classList.add("hot"); p.hg.classList.add("hot");
+            if (el === p.g) handlesEl.append(p.hg);  // this edge's ends go on top of any other edge's ends at the same spot
+          };
+          el.onmouseleave = () => { p.g.classList.remove("hot"); p.hg.classList.remove("hot"); };
+        }
+        p.hg.append(...p.ends);
+        handlesEl.append(p.hg);
+        if (p.ghost) p.line.onanimationend = () => { p.ghost.remove(); p.ghost = null; };
+        p.hit.onmousedown = e => bendEdge(e, edge, key);
+        p.g.append(...[p.ghost, p.line, p.head, p.hit].filter(Boolean));
+        edgesEl.append(p.g);
+      }
+      const [p1, p2] = endPoints(A, B, an[0], an[1]), drag = endDrag?.edge === edge ? endDrag.end : -1;
+      const { d, head, ends, bz } = curve(eased(key, 0, A, p1, drag === 0 || !A.w), eased(key, 1, B, p2, drag === 1 || !B.w), bends[key]);
+      for (const el of [p.ghost, p.line, p.hit]) el?.setAttribute("d", d);
+      p.head.setAttribute("d", head);
+      p.bz = bz;
+      p.g.classList.toggle("picked", !!traverse && pickedItem()?.edge === edge);
+      p.g.classList.toggle("selected", selectedEdges.has(edge));
+      p.hg.classList.toggle("selected", selectedEdges.has(edge));
+      p.ends.forEach((h, i) => h.setAttribute("transform", `translate(${ends[i][0]} ${ends[i][1]}) scale(${hs})`));
+    }
+    for (const key in paths) if (!live.has(key)) { paths[key].g.remove(); paths[key].hg.remove(); delete paths[key]; delete shown[key]; }
+    if (easing && !easeFrame) easeFrame = requestAnimationFrame(() => { easeFrame = 0; drawEdges(); });
+
+    drawTraverse(hs);
+
+    // the preview: grey lines that grow out of the selected note(s)
+    const prev = items.filter(it => it.preview);
+    if (!prev.length) return preview.setAttribute("display", "none");
+    while (preview.children.length < prev.length * 2) preview.append(svg("path", { class: "line", pathLength: 1 }), svg("path", { class: "head" }));
+    while (preview.children.length > prev.length * 2) preview.lastChild.remove();
+    prev.forEach(({ A, B, an }, i) => {
+      const { d, head } = curve(...endPoints(A, B, an[0], an[1]));
+      preview.children[2 * i].setAttribute("d", d);
+      preview.children[2 * i + 1].setAttribute("d", head);
+    });
+    preview.removeAttribute("display");
+  }
+
+  // the latest mouse event, pressed or not (a press without movement still counts as released after it)
+  for (const type of ["mousemove", "mousedown", "mouseup"]) addEventListener(type, e => { mouse = e; if (eHeld) drawEdges(); });
+
+  // links each source -> target. Sources already linked are left alone; only if all of them are linked
+  // does the click remove those edges instead (so clicking again undoes it)
+  function link(sources, target) {
+    const linked = e => (sources.includes(e[0]) && e[1] === target) || (e[0] === target && sources.includes(e[1]));
+    const missing = sources.filter(a => !board.edges.some(e => linked(e) && e.includes(a)));
+    if (missing.length) for (const a of missing) { board.edges.push([a, target]); fresh.add(a + "|" + target); }
+    else board.edges = board.edges.filter(e => !linked(e));
+    drawEdges(); save();
+  }
+
+  // click an edge to select it; drag it to bend it, and on release it springs back (the bend is never saved)
+  function bendEdge(e, edge, key) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const o = bends[key] ||= { x: 0, y: 0, vx: 0, vy: 0 };
+    o.loop = null;  // stops a spring that is still running
+    const bx = o.x, by = o.y;
+    let moved = false;
+    track(e, (dx, dy) => {
+      if (!moved && Math.hypot(dx, dy) * board.view.z < 4) return;
+      moved = true;
+      // both control points move, which moves the curve's middle by 3/4 of that: divide so the middle follows the mouse
+      o.x = bx + dx / .75;
+      o.y = by + dy / .75;
+      drawEdges();
+    }, () => {
+      springBack(key, o);
+      if (moved) return;
+      // click selects the edge; cmd/shift-click adds or removes it; clicking the only selected edge deselects it
+      const add = e.metaKey || e.shiftKey, edges = new Set(add ? selectedEdges : []);
+      if (add && selectedEdges.has(edge)) edges.delete(edge);
+      else if (add || !(selectedEdges.has(edge) && selectedEdges.size === 1)) edges.add(edge);
+      select([], edges);
+    });
+  }
+
+  // drag an edge's end handle: slide it around its note, or drop it on another note to reconnect the edge there
+  function dragEnd(e, edge, end) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const key = edge[0] + "|" + edge[1], other = edge[1 - end];
+    let target = null;
+    paths[key].hg.classList.add("dragging");
+    track(e, (dx, dy, m) => {
+      const p = toWorld(m), near = R => p.x > R.x - 24 && p.x < R.x + R.w + 24 && p.y > R.y - 24 && p.y < R.y + R.h + 24;
+      const hits = board.notes.filter(n => n.id !== other && near(rectOf(els[n.id])));
+      target = (hits.find(n => n.id === edge[end]) || hits[0])?.id;  // stick to the current note when notes overlap
+      const R = target && rectOf(els[target]);
+      endDrag = { edge, end, rect: R || { ...p, w: 0, h: 0 }, anchor: R ? project(R, p) : null };
+      for (const id in els) els[id].classList.toggle("drop-target", id === target && id !== edge[end]);
+      drawEdges();
+    }, () => {
+      paths[key]?.hg.classList.remove("dragging");
+      for (const id in els) els[id].classList.remove("drop-target");
+      if (target && endDrag) {
+        const pair = end ? [edge[0], target] : [target, edge[1]];
+        const taken = board.edges.some(x => x !== edge && x.includes(pair[0]) && x.includes(pair[1]));
+        if (!taken) { edge[end] = target; edge[2 + end] = endDrag.anchor; save(); }
+      }
+      endDrag = null;  // dropped on empty space (or a note already linked): it snaps back
+      drawEdges();
+    });
+  }
+
+  function springBack(key, o) {
+    const token = o.loop = {};
+    let last = performance.now();
+    o.vx = o.vy = 0;
+    const step = t => {
+      if (o.loop !== token) return;
+      const dt = Math.min(.032, (t - last) / 1000);
+      last = t;
+      o.vx += (-300 * o.x - 11 * o.vx) * dt;  // underdamped spring: overshoots a little, then settles
+      o.vy += (-300 * o.y - 11 * o.vy) * dt;
+      o.x += o.vx * dt;
+      o.y += o.vy * dt;
+      if (Math.hypot(o.x, o.y, o.vx / 10, o.vy / 10) < .2) delete bends[key];
+      else requestAnimationFrame(step);
+      drawEdges();
+    };
+    requestAnimationFrame(step);
+  }
+
+  // ---------- notes ----------
+  function fitTextarea(el) {
+    const ta = el.querySelector("textarea");
+    if (ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; }
+  }
+
+  // flips the n-th "[ ]" / "[x]" task in the note's markdown, and every task nested under it to match
+  // shortcut: counts tasks in the raw text, so a "- [ ]" inside a code block would throw the count off
+  const TASK = /^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX])\]/;
+  function toggleTask(note, n) {
+    const lines = note.text.split("\n");
+    let i = -1;
+    const at = lines.findIndex(l => TASK.test(l) && ++i === n);
+    if (at < 0) return;
+    const [, indent, c] = lines[at].match(TASK), mark = c === " " ? "[x]" : "[ ]";
+    lines[at] = lines[at].replace(/\[[ xX]\]/, mark);
+    for (let j = at + 1; j < lines.length; j++) {
+      if (!lines[j].trim()) continue;
+      if (lines[j].match(/^\s*/)[0].length <= indent.length) break;  // back out of the nested part
+      if (TASK.test(lines[j])) lines[j] = lines[j].replace(/\[[ xX]\]/, mark);
+    }
+    note.text = lines.join("\n");
+  }
+
+  function resizeHandle(el, note) {
+    const h = document.createElement("div");
+    h.className = "resize";
+    h.onmousedown = e => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();  // keeps the textarea focused if the note is being edited
+      const ow = el.offsetWidth, oh = el.offsetHeight;
+      track(e, (dx, dy) => {
+        note.w = Math.max(MIN_W, ow + dx);
+        el.style.width = note.w + "px";
+        // min-height, so the note can never shrink smaller than its content
+        el.style.minHeight = Math.max(MIN_H, oh + dy) + "px";
+        fitTextarea(el);
+        drawEdges();
+      }, () => { note.h = el.offsetHeight; el.style.minHeight = note.h + "px"; save(); });
+    };
+    return h;
+  }
+
+  function fill(el, note) {
+    el.className = "note" + (selection.has(note.id) ? " selected" : "") + (note.text.trim() ? "" : " empty");
+    const md = document.createElement("div");
+    md.className = "md";
+    md.innerHTML = toHtml(note.text);
+    el.replaceChildren(md, numEl(note), resizeHandle(el, note));
+  }
+
+  const numEl = note => Object.assign(document.createElement("span"), { className: "num", textContent: note.n, ariaHidden: true });
+  const nextNum = () => Math.max(0, ...board.notes.map(n => n.n || 0)) + 1;
+
+  function render() {
+    world.querySelectorAll(".note").forEach(n => n.remove());
+    els = {};
+    for (const note of board.notes) {
+      const el = els[note.id] = document.createElement("div");
+      el.style.left = note.x + "px";
+      el.style.top = note.y + "px";
+      el.style.width = (note.w || SIZE) + "px";
+      el.style.minHeight = (note.h || SIZE) + "px";
+      paint(el, note.tint || settings().tint);
+      fill(el, note);
+      el.onmousedown = e => {
+        if (e.button !== 0) return;
+        e.stopPropagation();  // don't pan the board
+        if (e.ctrlKey) return;  // ctrl-click is a right-click on a Mac
+        if (e.target.closest(".task")) return;  // let the task box take the click
+        if (el.querySelector("textarea")) return e.target.tagName === "TEXTAREA" || e.preventDefault();
+        // dragging a selected note moves the whole selection
+        const group = selection.has(note.id) ? selectedNotes() : [note], start = group.map(n => [n.x, n.y]);
+        let moved = false;
+        track(e, (dx, dy) => {
+          if (!moved && Math.hypot(dx, dy) * board.view.z < 4) return;
+          moved = true;
+          group.forEach((n, i) => {
+            n.x = start[i][0] + dx;
+            n.y = start[i][1] + dy;
+            els[n.id].style.left = n.x + "px";
+            els[n.id].style.top = n.y + "px";
+          });
+          drawEdges();
+        }, up => moved ? save() : click(note, up, e));
+      };
+      el.onclick = e => {
+        const box = e.target.closest(".task");
+        if (!box) return;
+        const n = [...el.querySelectorAll(".task")].indexOf(box);
+        toggleTask(note, n);
+        fill(el, note);
+        el.querySelectorAll(".task")[n]?.classList.add("ticked");
+        drawEdges(); save();
+      };
+      el.ondblclick = e => { if (!e.target.closest(".task") && !el.querySelector("textarea")) edit(note); };
+      el.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); noteMenu(e, note); };
+      world.insertBefore(el, handlesEl);
+    }
+    drawEdges();
+  }
+
+  // Bring forward (+1) / send backward (-1): moves each note past the next note it overlaps, in that direction
+  function restack(notes, dir) {
+    const ids = new Set(notes.map(n => n.id)), R = n => rectOf(els[n.id]);
+    const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const order = [...notes].sort((a, b) => (board.notes.indexOf(b) - board.notes.indexOf(a)) * dir);  // the front-most moves first
+    for (const note of order) {
+      const i = board.notes.indexOf(note);
+      let j = i + dir;
+      while (board.notes[j] && (ids.has(board.notes[j].id) || !overlaps(R(note), R(board.notes[j])))) j += dir;
+      if (!board.notes[j]) continue;  // nothing it overlaps that way
+      board.notes.splice(i, 1);
+      board.notes.splice(j, 0, note);
+    }
+    for (const n of board.notes) world.insertBefore(els[n.id], handlesEl);
+    save();
+  }
+
+  // click selects; cmd/shift-click adds or removes; with E held, click links the selection to this note
+  function click(note, up, down) {
+    if (up.detail > 1) return;
+    if (down.metaKey || down.shiftKey) {  // checked first, so cmd-clicking adds to the selection even while E is held
+      const ids = new Set(selection);
+      ids.has(note.id) ? ids.delete(note.id) : ids.add(note.id);
+      return select(ids);
+    }
+    const others = [...selection].filter(id => id !== note.id);
+    if (eHeld && selection.has(note.id)) return;  // links only go to notes outside the selection
+    if (eHeld && others.length) return link(others, note.id);
+    select(selection.has(note.id) && selection.size === 1 ? [] : [note.id]);
+  }
+
+  // replace the textarea's selection; execCommand keeps the browser's undo history, setRangeText is the fallback
+  function insert(ta, text) {
+    const ok = text ? document.execCommand("insertText", false, text) : document.execCommand("delete");
+    if (!ok) { ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, "end"); ta.oninput(); }
+  }
+
+  // Tab / Shift+Tab indents or outdents the current line, or every selected line
+  function indent(ta, out) {
+    const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd, from = v.lastIndexOf("\n", s - 1) + 1;
+    const n = +settings().indent, lines = v.slice(from, e).split("\n");
+    const changed = lines.map(l => out ? l.replace(new RegExp(`^ {1,${n}}`), "") : " ".repeat(n) + l);
+    const text = changed.join("\n");
+    ta.setSelectionRange(from, e);
+    insert(ta, text);
+    ta.setSelectionRange(Math.max(from, s + changed[0].length - lines[0].length), from + text.length);
+  }
+
+  // Enter starts the next item of the same list (or keeps the indent). On an empty line or item that's indented it
+  // outdents one level instead, like Obsidian; on an empty top-level item it ends the list.
+  // Backspace just after a list marker removes the marker; inside the indent it removes one level
+  const LIST = /^( *)([-*+]|\d+[.)])( \[[ xX]\])? +/;  // indent, marker, task box
+  function editorKeys(ta, e) {
+    const v = ta.value, at = ta.selectionStart, from = v.lastIndexOf("\n", at - 1) + 1, before = v.slice(from, at);
+    const end = v.indexOf("\n", at), after = v.slice(at, end < 0 ? v.length : end);
+    const lead = before.match(/^ */)[0], m = before.match(LIST), onMarker = m?.[0] === before;
+    const n = +settings().indent, level = lead.length % n || n;
+    const clearMarker = () => { e.preventDefault(); ta.setSelectionRange(from + lead.length, at); insert(ta, ""); };
+    if (e.key === "Enter" && !e.shiftKey) {
+      if (lead && (onMarker || lead === before) && !after.trim()) {
+        e.preventDefault();
+        ta.setSelectionRange(from, from + level);
+        insert(ta, "");
+        return ta.setSelectionRange(at - level, at - level);
+      }
+      if (onMarker && !after.trim()) return clearMarker();
+      if (!m && !lead) return;
+      e.preventDefault();
+      const marker = m && (/\d/.test(m[2]) ? parseInt(m[2]) + 1 + m[2].slice(-1) : m[2]) + (m[3] ? " [ ]" : "") + " ";
+      insert(ta, "\n" + lead + (marker || ""));
+    }
+    if (e.key !== "Backspace" || at !== ta.selectionEnd) return;
+    if (onMarker) return clearMarker();
+    if (before && lead === before) {
+      e.preventDefault();
+      ta.setSelectionRange(at - level, at);
+      insert(ta, "");
+    }
+  }
+
+  function edit(note) {
+    const el = els[note.id];
+    select();
+    const ta = document.createElement("textarea");
+    ta.value = note.text;
+    ta.placeholder = "Write in markdown…";
+    ta.setAttribute("aria-label", "Note text");
+    el.replaceChildren(ta, numEl(note), resizeHandle(el, note));
+    el.classList.remove("empty");
+    ta.oninput = () => { note.text = ta.value; fitTextarea(el); drawEdges(); save(); };
+    ta.onkeydown = e => {
+      if (e.key === "Escape") ta.blur();
+      if (e.key === "Tab") { e.preventDefault(); indent(ta, e.shiftKey); }
+      editorKeys(ta, e);
+    };
+    ta.onblur = () => { fill(el, note); drawEdges(); if (power() && els[note.id]) select([note.id]); };
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    fitTextarea(el);
+  }
+
+  function createNote(p, from = []) {
+    const note = { id: crypto.randomUUID(), n: nextNum(), x: p.x, y: p.y, w: SIZE, h: SIZE, text: "" };
+    board.notes.push(note);
+    for (const id of from) if (els[id]) { board.edges.push([id, note.id]); fresh.add(id + "|" + note.id); }
+    render(); save();
+    edit(note);
+    return note;
+  }
+
+  function confirmDelete(title, onDelete) {
+    document.getElementById("confirm-title").textContent = title;
+    pendingDelete = onDelete;
+    confirmEl.showModal();
+  }
+  // a note's first line without its markdown marks, cut to n characters
+  function noteTitle(note, n) {
+    const line = note.text.trim().split("\n")[0].replace(/^[#>*\-\s]+/, "").replace(/^\[[ xX]\]\s*/, "");
+    return line.length > n ? line.slice(0, n - 1).trimEnd() + "…" : line;
+  }
+  function askDeleteNotes(notes) {
+    const title = noteTitle(notes[0], 60);
+    confirmDelete(notes.length > 1 ? `Delete ${notes.length} notes?` : title ? `Delete “${title}”?` : "Delete this note?", () => remove(notes));
+  }
+  function askDeleteEdges(edges) {
+    confirmDelete(edges.length > 1 ? `Delete ${edges.length} connections?` : "Delete this connection?", () => {
+      board.edges = board.edges.filter(e => !edges.includes(e));
+      select(); save();
+    });
+  }
+  // Esc cancels natively; clicking the backdrop cancels too
+  confirmEl.onclick = e => {
+    if (e.target.value === "delete") pendingDelete();
+    if (e.target.value || e.target === confirmEl) confirmEl.close();
+  };
+
+  function remove(notes) {
+    const gone = new Set(notes.map(n => n.id));
+    board.notes = board.notes.filter(n => !gone.has(n.id));
+    board.edges = board.edges.filter(e => !gone.has(e[0]) && !gone.has(e[1]));
+    render(); save();
+    const kept = [...selection].filter(id => !gone.has(id)), back = !kept.length && gone.size && recent.findLast(id => els[id]);
+    if (!back) return select(kept, [...selectedEdges].filter(e => board.edges.includes(e)));
+    const note = board.notes.find(n => n.id === back);
+    power() ? selectNote(note) : select([back]);
+  }
+
+  // right-click a note: background tint and delete, for the whole selection if the note is part of it
+  function noteMenu(e, note) {
+    const targets = selection.has(note.id) ? selectedNotes() : [note];
+    const swatches = Object.assign(document.createElement("div"), { className: "swatches" });
+    Object.keys(TINTS).forEach((name, i) => {
+      const color = swatchColour(name), label = name[0].toUpperCase() + name.slice(1);
+      const b = Object.assign(document.createElement("button"), { className: "swatch", title: `${label}  ${(i + 1) % 10}` });
+      b.dataset.shortcut = (i + 1) % 10;  // 1–9, then 0
+      const shown = name === "default" ? swatchColour(settings().tint) : color;  // "Default" follows the board's note colour
+      b.style.background = shown;
+      b.setAttribute("aria-label", label + " background");
+      b.classList.toggle("current", (note.tint || "default") === name);
+      b.onclick = () => {  // the menu stays open, so colours can be tried in turn
+        for (const n of targets) { n.tint = name === "default" ? undefined : name; paint(els[n.id], n.tint || settings().tint); }
+        swatches.querySelectorAll(".swatch").forEach(s => s.classList.toggle("current", s === b));
+        save();
+      };
+      swatches.append(b);
+    });
+    const label = Object.assign(document.createElement("div"), { className: "label", textContent: "Background" });
+    label.append(Object.assign(document.createElement("kbd"), { textContent: "1–0" }));
+    openMenu(e, [
+      label,
+      swatches,
+      document.createElement("hr"),
+      ["Bring forward", () => restack(targets, 1), "", "⌘]"],
+      ["Send backward", () => restack(targets, -1), "", "⌘["],
+      document.createElement("hr"),
+      [targets.length > 1 ? `Delete ${targets.length} notes` : "Delete note", () => askDeleteNotes(targets), "danger", "D ⌫"],
+    ]);
+  }
+
+  // ---------- menu ----------
+  // items: [label, action, extra class, shortcut] for a menu entry, or any element to show as is.
+  // The shortcut is shown at the right and works while the menu is open.
+  function openMenu(e, items) {
+    menu.replaceChildren(...items.map(item => {
+      if (item instanceof Node) return item;
+      const [label, fn, cls = "", key] = item;
+      const b = Object.assign(document.createElement("button"), { className: "item " + cls, textContent: label, onclick: () => { menu.hidden = true; fn(); } });
+      b.setAttribute("role", "menuitem");
+      if (key) { b.dataset.shortcut = key; b.append(Object.assign(document.createElement("kbd"), { textContent: key.split(" ")[0] })); }
+      return b;
+    }));
+    menu.style.left = e.clientX + "px";
+    menu.style.top = e.clientY + "px";
+    menu.hidden = false;
+    menu.style.animation = "none";  // restart the pop-in animation
+    menu.offsetWidth;
+    menu.style.animation = "";
+    menu.querySelector("button").focus();
+  }
+
+  addEventListener("mousedown", e => {
+    menuWasOpen = !menu.hidden;
+    if (!menu.contains(e.target)) menu.hidden = true;
+  }, true);
+
+  // a key press as shown in the menus: "⌘A", "⌫", "N" (Ctrl counts as ⌘ off a Mac)
+  const keyName = e => (e.metaKey || e.ctrlKey ? "⌘" : "") + (e.shiftKey && e.key.length > 1 ? "⇧" : "")
+    + ({ Backspace: "⌫", Delete: "⌫", Escape: "Esc", Enter: "↵" }[e.key] || (e.key.length === 1 ? e.key.toUpperCase() : e.key));
+  const typing = () => document.activeElement?.matches("textarea, input, [contenteditable]");
+  // clicks the button in el whose shortcut is k, if there is one
+  function press(el, k) {
+    const b = [...el.querySelectorAll("[data-shortcut]")].find(b => b.dataset.shortcut.split(" ").includes(k));
+    b?.click();
+    return !!b;
+  }
+  const GLOBAL = {
+    "⌘A": () => select(board.notes.map(n => n.id)),
+    "⌘E": () => select([], board.edges),
+    "⌘]": () => restack(selectedNotes(), 1),
+    "⌘[": () => restack(selectedNotes(), -1),
+    "⌘/": () => showKeys(),
+    "⌘\\": () => openSettings(),
+    "M": () => openSettings(),  // plain M: typing "m" with a note selected doesn't start editing
+    "⌘Z": e => undo(e.shiftKey),  // ⇧⌘Z redoes
+  };
+
+  addEventListener("keydown", e => {
+    if (confirmEl.open || keysEl.open || graphEl.open) return;  // dialogs handle their own keys (Esc closes)
+    if (e.target.closest?.("textarea, input")) return;  // so do the note editor and the command bar
+    if (e.key === "Escape") {
+      menu.hidden = true; openSettings(false); count = "";
+      if (pending) { pending = null; return status(); }  // Esc cancels a pending s / c / cc and keeps the note selected
+      return traverse ? endTraverse() : select();
+    }
+    if (typing()) return;
+    const k = keyName(e);
+    if (!menu.hidden) {  // an open menu takes its own keys; Enter, Space and arrows stay with its buttons
+      if (press(menu, k)) return e.preventDefault();
+      if (!e.metaKey && !e.ctrlKey) return;
+    }
+    if (settingsEl.classList.contains("open") && panelKey(k)) return e.preventDefault();
+    if (traverse && traverseKey(e)) return e.preventDefault();
+    if (GLOBAL[k]) { e.preventDefault(); menu.hidden = true; return GLOBAL[k](e); }
+    if (e.key === ":" && !e.metaKey && !e.ctrlKey) { e.preventDefault(); return openCommand(); }
+    // (in normal mode, with one note selected, - and + still start editing it: "- " begins a list)
+    if ("+=-_".includes(e.key) && (power() || selection.size !== 1) && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); return zoomBy(e.key === "+" || e.key === "=" ? 1.25 : .8); }
+    if (k === "E" && !e.altKey) {
+      e.preventDefault(); holdE(true);  // hold E + click a note: link to it
+      if (power() && !e.repeat) powerKey(e);  // power mode: e then a note's number links to it too
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;  // someone else's shortcut
+    if (power() && powerKey(e)) return e.preventDefault();
+    if ((k === "⌫" || k === "D") && (selection.size || selectedEdges.size)) {  // D: so typing "d" never starts editing
+      e.preventDefault();
+      return selection.size ? askDeleteNotes(selectedNotes()) : askDeleteEdges([...selectedEdges]);
+    }
+    if (k === "N" && !selection.size && mouse) { e.preventDefault(); return createNote(toWorld(mouse)); }
+    // typing with one note selected starts editing it; the key lands in the new textarea.
+    // In power mode letters are commands, so only Enter or i edit.
+    if (selection.size === 1 && (power() ? e.key === "Enter" || e.key === "i" : e.key.length === 1 || e.key === "Enter")) {
+      if (e.key === "Enter" || power()) e.preventDefault();
+      edit(selectedNotes()[0]);
+    }
+  });
+
+  // ---------- board ----------
+  // drag empty space to pan; double-click it to create a note (linked from the selected ones, if any);
+  // click it to open the menu
+  // (or just to deselect / stop editing / close the menu)
+  boardEl.onmousedown = e => {
+    if (e.button !== 0) return;
+    const busy = menuWasOpen || selection.size || selectedEdges.size || document.activeElement.tagName === "TEXTAREA";
+    if (e.detail === 1) linkFrom = [...selection];  // the first click deselects, so remember it for a double-click
+    const v = board.view, vx = v.x, vy = v.y;
+    let moved = false;
+    track(e, (dx, dy) => {
+      if (!moved && Math.hypot(dx, dy) * v.z < 4) return;
+      moved = true;
+      v.x = vx + dx * v.z;
+      v.y = vy + dy * v.z;
+      applyView();
+    }, e => {
+      if (moved) return save();
+      clearTimeout(menuTimer);
+      const p = toWorld(e);
+      if (e.detail === 2) { menu.hidden = true; return createNote(p, linkFrom); }
+      if (selection.size || selectedEdges.size) return select();
+      if (busy) return;
+      // wait a beat, so the first click of a double-click doesn't flash the menu
+      menuTimer = setTimeout(() => openMenu(e, [["Create note", () => createNote(p), "", "N"]]), 200);
+    });
+  };
+
+  // two-finger scroll pans, pinch (ctrl+wheel) zooms around the cursor
+  boardEl.addEventListener("wheel", e => {
+    e.preventDefault();
+    menu.hidden = true;
+    const v = board.view;
+    if (e.ctrlKey) {
+      const z = Math.min(3, Math.max(.01, v.z * Math.exp(-e.deltaY * .01)));
+      v.x = e.clientX - (e.clientX - v.x) * z / v.z;
+      v.y = e.clientY - (e.clientY - v.y) * z / v.z;
+      v.z = z;
+    } else { v.x -= e.deltaX; v.y -= e.deltaY; }
+    applyView(); drawEdges(); save();
+  }, { passive: false });
+
+  // ---------- board settings ----------
+  const settingsBtn = document.getElementById("settings-btn"), settingsEl = document.getElementById("settings");
+  function openSettings(open = !settingsEl.classList.contains("open")) {
+    settingsEl.classList.toggle("open", open);
+    settingsBtn.setAttribute("aria-expanded", open);
+  }
+  settingsBtn.onclick = () => { openSettings(); settingsBtn.blur(); };
+  addEventListener("mousedown", e => { if (!settingsEl.contains(e.target) && !settingsBtn.contains(e.target)) openSettings(false); }, true);
+
+  function applySettings() {
+    const st = settings();
+    const d = +dark();
+    document.documentElement.dataset.theme = d ? "dark" : "light";
+    document.body.classList.toggle("power", power());
+    status();
+    document.documentElement.style.setProperty("--note-size", st.size + "px");
+    document.documentElement.style.setProperty("--indent", st.indent);
+    boardEl.style.backgroundColor = BGS[st.bg][d];
+    applyView();
+    for (const n of board.notes) if (els[n.id]) paint(els[n.id], n.tint || st.tint);
+    // the panel's swatches and previews follow the theme
+    for (const b of settingsEl.querySelectorAll("[data-key=bg]")) {
+      const [light, darkColour, darkName] = BGS[b.dataset.value];
+      b.style.background = d ? darkColour : light;
+      b.title = (d ? darkName : b.dataset.value) + " background";
+      b.setAttribute("aria-label", b.title);
+    }
+    for (const b of settingsEl.querySelectorAll("[data-key=tint]")) b.style.background = swatchColour(b.dataset.value);
+    for (const b of settingsEl.querySelectorAll("[data-key=pattern] span")) b.style.backgroundImage = pattern(b.parentNode.dataset.value).image;
+    requestAnimationFrame(drawEdges);  // text size changes note heights
+    // mark the current choice in each control
+    for (const b of settingsEl.querySelectorAll("[data-key]")) b.classList.toggle("current", String(st[b.dataset.key]) === b.dataset.value);
+    for (const t of settingsEl.querySelectorAll(".tile span")) t.style.backgroundColor = BGS[st.bg][d];
+  }
+  systemDark.addEventListener("change", () => applySettings());  // "System" follows the Mac's appearance live
+
+  function setting(key, value) {
+    board.settings = { ...settings(), [key]: value };
+    applySettings(); save();
+  }
+  function choice(parent, key, value, cls, label, build) {
+    const b = Object.assign(document.createElement("button"), { className: cls, title: label });
+    b.dataset.key = key;
+    b.dataset.value = value;
+    b.setAttribute("aria-label", label);
+    b.onclick = () => { setting(key, value); b.blur(); };
+    build?.(b);
+    parent.append(b);
+  }
+  for (const [name, label] of [["normal", "Normal"], ["power", "Power"]])
+    choice(document.getElementById("set-mode"), "mode", name, "", label + " mode", b => b.textContent = label);
+  for (const [name, label] of [["light", "Light"], ["dark", "Dark"], ["system", "System"]])
+    choice(document.getElementById("set-theme"), "theme", name, "", label + " theme", b => b.textContent = label);
+  for (const name of Object.keys(BGS)) choice(document.getElementById("set-bg"), "bg", name, "swatch", name + " background");
+  for (const name of PATTERNS)
+    choice(document.getElementById("set-pattern"), "pattern", name, "tile", name[0].toUpperCase() + name.slice(1), b => {
+      const preview = document.createElement("span");
+      preview.style.backgroundSize = "12px 12px";
+      b.append(preview, b.title);
+    });
+  for (const name of Object.keys(TINTS))
+    choice(document.getElementById("set-tint"), "tint", name, "swatch", name[0].toUpperCase() + name.slice(1) + " notes");
+  for (const [name, px] of Object.entries(SIZES))
+    choice(document.getElementById("set-size"), "size", String(px), "", `Text size ${name}`, b => { b.textContent = "Aa"; b.style.fontSize = px + "px"; });
+  for (const n of ["2", "4"]) choice(document.getElementById("set-indent"), "indent", n, "", `Indent ${n} spaces`, b => b.textContent = `${n} spaces`);
+
+  // while the panel is open, each section's letter steps through its options
+  const CYCLE = { V: ["mode", ["normal", "power"]], T: ["theme", ["light", "dark", "system"]], B: ["bg", Object.keys(BGS)], P: ["pattern", PATTERNS],
+                  C: ["tint", Object.keys(TINTS)], S: ["size", Object.values(SIZES).map(String)], I: ["indent", ["2", "4"]] };
+  function panelKey(k) {
+    if (k === "K") return showKeys(), true;
+    if (k === "X") return exportGraph(), true;
+    if (k === "G") return openImport(), true;
+    if (k === "F") return captureKeys(), true;
+    if (!CYCLE[k]) return false;
+    const [key, list] = CYCLE[k];
+    setting(key, list[(list.indexOf(String(settings()[key])) + 1) % list.length]);
+    return true;
+  }
+
+  // ---------- keyboard shortcuts popup ----------
+  const keysEl = document.getElementById("keys");
+  const KEYS = [
+    ["Board", [["Create note", "Double-click", "N"], ["Select several notes", "⌘ + click"], ["Select all notes", "⌘A"], ["Select all edges", "⌘E", "⇧⌘E"],
+               ["Link selected notes", "Hold E + click a note"], ["Bring forward", "⌘]"], ["Send backward", "⌘["], ["Delete selection", "⌫", "D"],
+               ["Deselect", "Esc"], ["Pan", "Drag", "Scroll"], ["Zoom", "Pinch", "Ctrl + scroll"], ["Zoom in / out", "+", "-"], ["Undo / redo", "⌘Z", "⇧⌘Z"], ["Command bar", ":"], ["Board settings", "M", "⌘\\"], ["Override browser shortcuts (full screen)", "F in ☰"], ["Keyboard shortcuts", "⌘/"]]],
+    ["Power mode (☰ → Mode, or :power)", [["Jump to the nearest note", "h", "j", "k", "l"], ["Move the selected notes a dot", "H", "J", "K", "L"], ["Move them 3 dots", "s", "h j k l"], ["New note that way", "c", "h j k l"], ["New linked note that way", "cc", "h j k l"], ["Link to a note (again to unlink)", "e", "number"],
+                 ["Repeat, like 5j or 3L", "count + key"], ["Edit the selected note", "↵", "i"], ["New note beside it", "n"],
+                 ["Traverse its edges", "t", "number", "↵"], ["Undo / redo", "u", "U"]]],
+    ["Writing", [["Edit selected note", "Type", "↵"], ["Indent / outdent", "Tab", "⇧Tab"], ["Next list item", "↵"],
+                 ["Outdent empty line, or end list", "↵"], ["Remove list marker", "⌫"], ["Finish editing", "Esc"]]],
+  ];
+  document.getElementById("keys-list").append(...KEYS.flatMap(([title, rows]) => [
+    Object.assign(document.createElement("h3"), { textContent: title }),
+    ...rows.map(([label, ...keys]) => {
+      const row = Object.assign(document.createElement("div"), { className: "row" });
+      row.append(Object.assign(document.createElement("span"), { textContent: label }), ...keys.map(k => Object.assign(document.createElement("kbd"), { textContent: k })));
+      return row;
+    }),
+  ]));
+  function showKeys() { openSettings(false); menu.hidden = true; keysEl.showModal(); keysEl.focus(); }  // focus the popup, not its × button
+  keysEl.onclick = e => { if (e.target === keysEl || e.target.closest(".close")) keysEl.close(); };
+  document.getElementById("show-keys").onclick = showKeys;
+
+  // Full screen plus the Keyboard Lock API (Chrome, Edge): the board then gets shortcuts the browser would
+  // otherwise take. Hold Esc to leave full screen.
+  const fullscreenBtn = document.getElementById("fullscreen");
+  async function captureKeys() {
+    if (document.fullscreenElement) return document.exitFullscreen();
+    await document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    await navigator.keyboard?.lock?.().catch(() => {});
+  }
+  fullscreenBtn.onclick = captureKeys;
+  document.addEventListener("fullscreenchange", () => {
+    fullscreenBtn.firstChild.textContent = document.fullscreenElement ? "Exit full screen " : "Override browser shortcuts ";
+  });
+
+  // ---------- power mode ----------
+  const power = () => settings().mode === "power";
+  let flashTimer;
+  const statusEl = document.getElementById("status"), cmdEl = document.getElementById("cmd"), cmdInput = document.getElementById("cmd-input");
+  const cmdList = document.getElementById("cmd-list"), cmdError = document.getElementById("cmd-error");
+
+  // the status line: NOR (selecting), INS (writing in a note), CMD (command bar), TRV (traversing)
+  function status(message) {
+    const editing = !!document.activeElement?.matches(".note textarea"), mode = statusEl.querySelector(".mode");
+    mode.textContent = !cmdEl.hidden ? "CMD" : traverse ? "TRV" : editing ? "INS" : "NOR";
+    mode.classList.toggle("ins", editing);
+    const one = selection.size === 1 ? selectedNotes()[0] : null;
+    statusEl.querySelector(".info").textContent = message
+      || (traverse ? (traverse.pick ? `to note ${traverse.pick}` : "type a note's number") + " · ↵ goes" : "")
+      || (pending?.key === "e" ? `link to note ${pending.typed || "…"}` + (pending.typed ? " · ↵" : ": type its number") : "")
+      || (pending ? { s: `move ${3 * pending.n} dots`, c: `new note${pending.n > 1 ? ` ${3 * pending.n} dots away` : ""} (c again: linked)`, cc: `new linked note${pending.n > 1 ? ` ${3 * pending.n} dots away` : ""}` }[pending.key] + ": h j k l" : "")
+      || (count ? count : "")
+      || (one ? `note ${one.n}` : selection.size ? `${selection.size} notes` : selectedEdges.size ? `${selectedEdges.size} edges` : "");
+  }
+  function flash(message) {
+    status(message);
+    statusEl.classList.add("flash");
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => { statusEl.classList.remove("flash"); status(); }, 1800);
+  }
+  document.addEventListener("focusin", () => status());
+  document.addEventListener("focusout", () => setTimeout(status));
+
+  addEventListener("mousedown", () => { if (pending) { pending = null; status(); } }, true);  // any click (say, hold E + click) cancels s / c / e; capture, as notes stop clicks
+
+  // smooth view changes: apply(k) sets the view for progress k (0..1, eased)
+  let viewAnim = 0;
+  function animateView(apply) {
+    const token = ++viewAnim, t0 = performance.now();
+    const step = t => {
+      if (token !== viewAnim) return;
+      const k = Math.min(1, (t - t0) / 260);
+      apply(1 - (1 - k) ** 3);
+      applyView(); drawEdges();
+      if (k < 1) requestAnimationFrame(step); else save();
+    };
+    requestAnimationFrame(step);
+  }
+  // zooms around the selected notes, gliding them to the middle of the screen; with none, around the middle
+  function zoomBy(f) {
+    const v = board.view, z0 = v.z, z1 = Math.min(3, Math.max(.01, z0 * f)), cx = innerWidth / 2, cy = innerHeight / 2;
+    const rs = selectedNotes().map(n => rectOf(els[n.id]));
+    const [wx, wy] = rs.length
+      ? [(Math.min(...rs.map(r => r.x)) + Math.max(...rs.map(r => r.x + r.w))) / 2, (Math.min(...rs.map(r => r.y)) + Math.max(...rs.map(r => r.y + r.h))) / 2]
+      : [(cx - v.x) / z0, (cy - v.y) / z0];
+    const sx = wx * z0 + v.x, sy = wy * z0 + v.y;  // where that point is on screen now
+    animateView(k => {
+      v.z = z0 * (z1 / z0) ** k;
+      v.x = sx + (cx - sx) * k - wx * v.z;
+      v.y = sy + (cy - sy) * k - wy * v.z;
+    });
+  }
+  // scrolls a note to the middle of the screen: always, or (by default) only if any of it is off screen
+  function reveal(note, always) {
+    const R = rectOf(els[note.id]), v = board.view, m = 60, x0 = v.x, y0 = v.y;
+    const sx = R.x * v.z + v.x, sy = R.y * v.z + v.y;
+    if (!always && sx >= m && sy >= m && sx + R.w * v.z <= innerWidth - m && sy + R.h * v.z <= innerHeight - m) return;
+    const tx = innerWidth / 2 - (R.x + R.w / 2) * v.z, ty = innerHeight / 2 - (R.y + R.h / 2) * v.z;
+    animateView(k => { v.x = x0 + (tx - x0) * k; v.y = y0 + (ty - y0) * k; });
+  }
+  const centre = n => { const R = rectOf(els[n.id]); return { x: R.x + R.w / 2, y: R.y + R.h / 2 }; };
+  function selectNote(note) { select([note.id]); reveal(note, true); }  // h j k l, traverse, :12
+
+  const DIRS = { h: [-1, 0], left: [-1, 0], j: [0, 1], down: [0, 1], k: [0, -1], up: [0, -1], l: [1, 0], right: [1, 0] };
+  const fail = message => { throw new Error(message); };
+  const one = () => selection.size === 1 ? selectedNotes()[0] : fail("Select one note first");
+  const dirArg = a => DIRS[a?.toLowerCase()] || fail("Give a direction: h, j, k or l");
+  const noteArg = a => board.notes.find(n => String(n.n) === a) || fail(a ? `There's no note ${a}` : "Give a note number");
+  const attempt = fn => { try { fn(); } catch (err) { flash(err.message); } };
+
+  // h j k l: the nearest note that way, favouring ones straight ahead over ones off to the side
+  function jump([dx, dy]) {
+    const cur = selection.size === 1 && selectedNotes()[0];
+    if (!cur) {  // nothing selected: start from the note nearest the middle of the screen
+      const c = toWorld({ clientX: innerWidth / 2, clientY: innerHeight / 2 });
+      const near = board.notes.map(n => [n, Math.hypot(centre(n).x - c.x, centre(n).y - c.y)]).sort((a, b) => a[1] - b[1])[0];
+      return near && selectNote(near[0]);
+    }
+    const c = centre(cur);
+    let best = null, bestScore = Infinity;
+    for (const n of board.notes) {
+      if (n === cur) continue;
+      const p = centre(n), along = (p.x - c.x) * dx + (p.y - c.y) * dy, side = Math.abs((p.x - c.x) * dy - (p.y - c.y) * dx);
+      if (along > 1 && along + 2 * side < bestScore) { best = n; bestScore = along + 2 * side; }
+    }
+    if (best) selectNote(best); else flash("No note that way");
+  }
+  // H J K L, or :s — move the selected notes by whole dots (24px)
+  function nudge([dx, dy], n) {
+    if (!selection.size) fail("Select a note first");
+    for (const note of selectedNotes()) {
+      note.x += dx * 24 * n; note.y += dy * 24 * n;
+      els[note.id].style.left = note.x + "px"; els[note.id].style.top = note.y + "px";
+    }
+    drawEdges(); save();
+    // the camera follows, so the notes keep their place on screen and the board slides past
+    const v = board.view, x0 = v.x, y0 = v.y, tx = x0 - dx * 24 * n * v.z, ty = y0 - dy * 24 * n * v.z;
+    animateView(k => { v.x = x0 + (tx - x0) * k; v.y = y0 + (ty - y0) * k; });
+  }
+  // a new note beside this one, stepping further out past any note already there
+  // dots: the gap in dots (24px); without it, 3 dots, stepping further out past any note already there
+  function createBeside(note, [dx, dy], linked, dots) {
+    const R = rectOf(els[note.id]), gap = dots ? dots * 24 : 72;
+    let q = { x: dx > 0 ? R.x + R.w + gap : dx < 0 ? R.x - SIZE - gap : R.x, y: dy > 0 ? R.y + R.h + gap : dy < 0 ? R.y - SIZE - gap : R.y };
+    const taken = q => board.notes.some(n => {
+      const r = rectOf(els[n.id]);
+      return q.x < r.x + r.w + 24 && r.x < q.x + SIZE + 24 && q.y < r.y + r.h + 24 && r.y < q.y + SIZE + 24;
+    });
+    for (let i = 0; i < 30 && !dots && taken(q); i++) q = { x: q.x + dx * SIZE / 2, y: q.y + dy * SIZE / 2 };
+    reveal(createNote(q, linked ? [note.id] : []));
+  }
+
+  function powerKey(e) {
+    const key = e.key, n = Math.max(1, parseInt(count) || 1);
+    // s, c or cc then a direction (3 dots, like the usual gap between notes): s moves 3 dots (5s: 15); c makes a note that way, cc a linked one (a count
+    // multiplies the usual 3-dot gap: 5c h, 15 dots). c then c turns c into cc; any other key just cancels.
+    // e then a note's number links the selected notes to it (again to unlink, like :e). It links as soon as the
+    // number can only mean one note (notes 1 and 12: "1" waits for a "2" or ↵).
+    if (pending && key === " ") return true;  // a space after s, c or e is fine: 5c h
+    if (pending?.key === "e") {
+      const linkTo = typed => {
+        const to = board.notes.find(n => String(n.n) === typed), from = [...selection].filter(id => id !== to?.id);
+        if (!to) flash(`There's no note ${typed}`);
+        else if (!from.length) flash("A note can't link to itself");
+        else link(from, to.id);
+      };
+      const typed = /^[0-9]$/.test(key) ? pending.typed + key : pending.typed;
+      const fits = board.notes.filter(n => String(n.n).startsWith(typed));
+      const go = key === "Enter" ? !!typed : /^[0-9]$/.test(key) && (!fits.length || (fits.length === 1 && String(fits[0].n) === typed));
+      if (/^[0-9]$/.test(key) || key === "Backspace") pending.typed = key === "Backspace" ? typed.slice(0, -1) : typed;
+      if (go || !/^[0-9]$|^Backspace$/.test(key)) pending = null;  // linked, or any other key: done
+      status();
+      if (go) linkTo(typed);  // after status(), so its message shows
+      return true;
+    }
+    if (pending) {
+      const p = pending;
+      pending = key === "c" && p.key === "c" ? { key: "cc", n: p.n } : null;
+      if ("hjkl".includes(key) && key.length === 1)
+        attempt(() => p.key === "s" ? nudge(DIRS[key], 3 * p.n) : createBeside(one(), DIRS[key], p.key === "cc", p.n > 1 ? 3 * p.n : 0));
+      status();
+      return true;
+    }
+    if (/^[0-9]$/.test(key) && (count || key !== "0")) { count += key; status(); return true; }
+    const repeat = count;
+    count = "";
+    if ("hjkl".includes(key) && key.length === 1) { for (let i = 0; i < n; i++) jump(DIRS[key]); return true; }
+    if ("HJKL".includes(key) && key.length === 1) { attempt(() => nudge(DIRS[key.toLowerCase()], n)); return true; }
+    if (key === "t") { attempt(startTraverse); return true; }
+    if (key === "s") { if (selection.size) { pending = { key, n }; status(); } else flash("Select a note first"); return true; }
+    if (key === "e") { if (selection.size) { pending = { key, typed: "" }; status(); } else flash("Select a note first"); return true; }
+    if (key === "c") { if (selection.size === 1) { pending = { key, n }; status(); } else flash("Select one note first"); return true; }
+    if (key === "u") { undo(false); return true; }
+    if (key === "U") { undo(true); return true; }
+    if (key === "n") {
+      const cur = selection.size === 1 && selectedNotes()[0];
+      if (cur) createBeside(cur, DIRS.l);
+      else { const c = toWorld({ clientX: innerWidth / 2, clientY: innerHeight / 2 }); createNote({ x: c.x - SIZE / 2, y: c.y - SIZE / 2 }); }
+      return true;
+    }
+    if (repeat) status();
+    return false;
+  }
+
+  // ---------- traverse ----------
+  // numbers the selected note's edges clockwise from 12 o'clock; type a number (or Tab through them), ↵ jumps
+  const traverseLayer = svg("g", { class: "traverse" });
+  function startTraverse() {
+    const note = one(), c = centre(note);
+    const items = board.edges.filter(e => e.includes(note.id)).map(edge => {
+      const other = board.notes.find(n => n.id === (edge[0] === note.id ? edge[1] : edge[0])), p = centre(other);
+      return { edge, other, angle: (Math.atan2(p.x - c.x, c.y - p.y) + 2 * Math.PI) % (2 * Math.PI) };
+    }).sort((a, b) => a.angle - b.angle);
+    if (!items.length) fail("This note has no edges");
+    traverse = { note, items, pick: String(items[0].other.n), typed: false };
+    traverseLayer.replaceChildren(...items.map((it, i) => {
+      const g = svg("g"), badge = svg("g");
+      const num = svg("text", { class: "n", "text-anchor": "middle", dy: "4.2" });
+      num.textContent = it.other.n;
+      const peek = svg("text", { class: "peek", dy: "4.2" });
+      peek.textContent = noteTitle(it.other, 22) || "Note " + it.other.n;
+      badge.style.animationDelay = i * 35 + "ms";
+      const r = Math.max(11, String(it.other.n).length * 4 + 4);  // room for 3-digit numbers
+      g.dataset.r = r;
+      badge.append(svg("circle", { r }), peek, num);
+      g.append(badge);
+      return g;
+    }));
+    handlesEl.append(traverseLayer);
+    drawEdges(); status();
+  }
+  // Each badge sits on its own edge, just outside the note, with the first words of the note the edge leads to
+  // beside it (on the outer side). A badge whose label would cover an earlier label or a note slides a little
+  // further along its edge; if that isn't enough (edges leaving side by side), it steps up or down until clear.
+  function drawTraverse(hs) {
+    if (!traverse || !els[traverse.note.id]) return;
+    const R = rectOf(els[traverse.note.id]), cx = R.x + R.w / 2, placed = [];
+    const outside = (x, y) => Math.hypot(Math.max(R.x - x, 0, x - R.x - R.w), Math.max(R.y - y, 0, y - R.y - R.h));
+    const notes = board.notes.map(n => { const r = rectOf(els[n.id]); return { x0: r.x, x1: r.x + r.w, y0: r.y, y1: r.y + r.h }; });
+    const hits = b => [...placed, ...notes].some(o => b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1);
+    const bzOf = it => paths[it.edge[0] + "|" + it.edge[1]]?.bz, cy = R.y + R.h / 2;
+    // the point on an edge, walking from the selected note's end (k = 0..120)
+    const along = (it, k) => {
+      const bz = bzOf(it), t = it.edge[0] === traverse.note.id ? k / 120 : 1 - k / 120, u = 1 - t;
+      return [u ** 3 * bz[0] + 3 * u * u * t * bz[2] + 3 * u * t * t * bz[4] + t ** 3 * bz[6],
+              u ** 3 * bz[1] + 3 * u * u * t * bz[3] + 3 * u * t * t * bz[5] + t ** 3 * bz[7]];
+    };
+    const startY = it => { for (let k = 1; k <= 120; k++) { const [x, y] = along(it, k); if (outside(x, y) >= 28 * hs) return y; } return cy; };
+    // place the badges nearest the note's middle first, so the others step outward and keep the order of their lines
+    const order = traverse.items.map((it, i) => i).filter(i => bzOf(traverse.items[i]) && traverseLayer.children[i])
+      .map(i => [i, Math.abs(startY(traverse.items[i]) - cy)]).sort((a, b) => a[1] - b[1]).map(([i]) => i);
+    for (const i of order) {
+      const it = traverse.items[i], g = traverseLayer.children[i], peek = g.querySelector(".peek");
+      const w = (peek.textContent.length * 7.3 + 20) * hs, r = +g.dataset.r;  // the label's width, roughly; the badge's radius
+      const box = (x, y, right) => right ? { x0: x - (r + 1) * hs, x1: x + (r + 6) * hs + w, y0: y - 12 * hs, y1: y + 12 * hs }
+                                         : { x0: x - (r + 6) * hs - w, x1: x + (r + 1) * hs, y0: y - 12 * hs, y1: y + 12 * hs };
+      let spot = null, first = null;
+      for (let k = 1; k <= 120 && !spot; k++) {
+        const [x, y] = along(it, k), out = outside(x, y);
+        if (out < 28 * hs) continue;
+        if (out > 90 * hs) break;  // only a short slide
+        const b = box(x, y, x >= cx);
+        first ||= { x, y, b };
+        if (!hits(b)) spot = { x, y, b };
+      }
+      if (!first) { const [x, y] = along(it, 0); first = { x, y }; }
+      // step away from the note's middle, up or down, until clear
+      for (let k = 0, dir = first.y < cy ? -1 : 1; k <= 30 && !spot; k++) {
+        const y = first.y + dir * k * 5 * hs, b = box(first.x, y, first.x >= cx);
+        if (!hits(b) || k === 30) spot = { x: first.x, y, b };
+      }
+      placed.push(spot.b);
+      const right = spot.x >= cx;
+      g.setAttribute("transform", `translate(${spot.x} ${spot.y}) scale(${hs})`);
+      g.classList.toggle("picked", it === pickedItem());
+      peek.setAttribute("x", right ? r + 6 : -r - 6);
+      peek.setAttribute("text-anchor", right ? "start" : "end");
+    }
+  }
+  function endTraverse() {
+    if (!traverse) return;
+    traverse = null;
+    traverseLayer.remove();
+    drawEdges(); status();
+  }
+  const pickedItem = () => traverse.items.find(it => String(it.other.n) === traverse.pick);
+  function traverseGo() {
+    const it = pickedItem();
+    if (!it) return flash(traverse.pick ? `Note ${traverse.pick} isn't linked to this one` : "Pick a note");
+    endTraverse();
+    selectNote(it.other);
+  }
+  function traverseKey(e) {
+    const t = traverse, n = t.items.length, go = () => (traverseGo(), true);
+    if (/^[0-9]$/.test(e.key)) {
+      // the digits typed so far pick a linked note by its number; go as soon as only one fits
+      // (linked notes 1 and 12: "1" waits for a "2" or ↵)
+      t.pick = t.typed ? t.pick + e.key : e.key;
+      t.typed = true;
+      const fits = t.items.filter(it => String(it.other.n).startsWith(t.pick));
+      if (!fits.length) { const typed = t.pick; t.pick = ""; t.typed = false; drawEdges(); flash(`No linked note ${typed}`); return true; }
+      else if (fits.length === 1) { t.pick = String(fits[0].other.n); return go(); }
+    } else if (e.key === "Tab") {
+      const i = t.items.indexOf(pickedItem());
+      t.pick = String(t.items[i < 0 ? (e.shiftKey ? n - 1 : 0) : (i + (e.shiftKey ? n - 1 : 1)) % n].other.n);
+      t.typed = false;
+    }
+    else if (e.key === "Enter") return go();
+    else if (e.key === "t") { endTraverse(); return true; }
+    else { endTraverse(); return false; }  // any other key ends traversing and does its usual thing
+    drawEdges(); status();
+    return true;
+  }
+
+  // ---------- command bar ----------
+  const COMMANDS = [
+    { name: "c", alias: "create", args: "<h|j|k|l> [dots]", opts: ["h", "j", "k", "l"], desc: "New note beside the selected one",
+      run: a => createBeside(one(), dirArg(a[0]), false, parseInt(a[1]) || 0) },
+    { name: "cc", args: "<h|j|k|l> [dots]", opts: ["h", "j", "k", "l"], desc: "New note beside it, linked from it",
+      run: a => createBeside(one(), dirArg(a[0]), true, parseInt(a[1]) || 0) },
+    { name: "s", alias: "shift", args: "<h|j|k|l> [n]", opts: ["h", "j", "k", "l"], desc: "Move the selected notes n dots",
+      run: a => nudge(dirArg(a[0]), Math.max(1, parseInt(a[1]) || 1)) },
+    { name: "n", alias: "note", args: "<number>", desc: "Go to a note (or just :12)", run: a => selectNote(noteArg(a[0])) },
+    { name: "e", alias: "edge", args: "[from] <to>", desc: "Link notes by number (again to unlink)",
+      run: a => {
+        const to = noteArg(a.at(-1)), from = a.length > 1 ? noteArg(a[0]) : one();
+        if (from === to) fail("A note can't link to itself");
+        link([from.id], to.id);
+      } },
+    { name: "d", alias: "delete", desc: "Delete the selection",
+      run: () => selection.size ? askDeleteNotes(selectedNotes()) : selectedEdges.size ? askDeleteEdges([...selectedEdges]) : fail("Nothing is selected") },
+    { name: "colour", alias: "color", args: "<colour>", opts: Object.keys(TINTS), desc: "Colour the selected notes",
+      run: a => {
+        if (!TINTS[a[0]]) fail("Colours: " + Object.keys(TINTS).join(", "));
+        if (!selection.size) fail("Select a note first");
+        for (const n of selectedNotes()) { n.tint = a[0] === "default" ? undefined : a[0]; paint(els[n.id], n.tint || settings().tint); }
+        save();
+      } },
+    { name: "forward", desc: "Bring the selected notes forward", run: () => restack(selectedNotes(), 1) },
+    { name: "backward", desc: "Send the selected notes backward", run: () => restack(selectedNotes(), -1) },
+    { name: "u", alias: "undo", desc: "Undo", run: () => undo(false) },
+    { name: "redo", desc: "Redo", run: () => undo(true) },
+    { name: "zoom", args: "<percent>", desc: "Zoom to a level; 100 is normal",
+      run: a => { const z = parseFloat(a[0]) / 100; if (!(z > 0)) fail("Give a zoom level, like :zoom 150"); zoomBy(z / board.view.z); } },
+    { name: "theme", args: "<light|dark|system>", opts: ["light", "dark", "system"], desc: "Switch the theme",
+      run: a => ["light", "dark", "system"].includes(a[0]) ? setting("theme", a[0]) : fail("Themes: light, dark, system") },
+    { name: "power", desc: "Switch to power mode", run: () => setting("mode", "power") },
+    { name: "normal", desc: "Switch to normal mode", run: () => setting("mode", "normal") },
+    { name: "keys", desc: "Show keyboard shortcuts", run: () => showKeys() },
+    { name: "export", desc: "Copy the board as JSON for an LLM", run: () => exportGraph() },
+    { name: "import", desc: "Paste back a graph from an LLM", run: () => openImport() },
+  ];
+  const findCommand = h => COMMANDS.find(c => c.name === h || c.alias === h);
+  let suggestions = [], active = 0;
+
+  function openCommand() {
+    menu.hidden = true; openSettings(false); endTraverse();
+    cmdEl.hidden = false;
+    cmdEl.style.animation = "none"; cmdEl.offsetWidth; cmdEl.style.animation = "";  // replay the pop-in
+    cmdInput.value = ""; cmdError.textContent = "";
+    cmdInput.focus();
+    suggest(); previewTraverse(); status();
+  }
+  // While the bar is empty or reads a number (:5), the linked notes show on the board with their numbers; the one
+  // typed is highlighted.
+  function previewTraverse() {
+    const [head = ""] = cmdInput.value.trim().split(/\s+/), number = /^\d+$/.test(head);
+    if (head && !number) return traverse?.preview && endTraverse();
+    if (!traverse) { try { startTraverse(); traverse.preview = true; } catch { return; } }
+    traverse.pick = number ? head : "";
+    drawEdges(); status();
+  }
+  function closeCommand() {
+    if (traverse?.preview) endTraverse();
+    cmdEl.hidden = true;
+    if (document.activeElement === cmdInput) cmdInput.blur();
+    status();
+  }
+  // the list under the bar: matching commands while typing the name, then that command's options
+  function suggest() {
+    const v = cmdInput.value.trimStart(), [head = "", ...rest] = v.split(/\s+/), inArgs = /\s/.test(v);
+    if (!v) suggestions = [];  // a bare : leaves the board (and the linked notes' numbers) in view
+    else if (/^\d+$/.test(head) && !inArgs) suggestions = [{ c: findCommand("n"), label: ":" + head, desc: `Go to note ${head}` }];
+    else if (!inArgs) suggestions = COMMANDS.filter(c => [c.name, c.alias].some(n => n?.startsWith(head.toLowerCase())))
+      .map(c => ({ c, label: c.name + (c.alias ? " · " + c.alias : ""), args: c.args, desc: c.desc, fill: c.name + (c.args ? " " : "") }));
+    else {
+      const c = findCommand(head.toLowerCase()), last = rest.at(-1) || "";
+      suggestions = !c ? [] : c.opts && rest.length === 1
+        ? c.opts.filter(o => o.startsWith(last)).map(o => ({ c, label: o, desc: c.desc, fill: head + " " + o + " " }))
+        : [{ c, label: c.name, args: c.args, desc: c.desc }];
+    }
+    active = Math.min(active, Math.max(0, suggestions.length - 1));
+    cmdList.replaceChildren(...suggestions.slice(0, 8).map((s, i) => {
+      const li = document.createElement("li");
+      li.className = i === active ? "active" : "";
+      li.setAttribute("role", "option");
+      li.append(Object.assign(document.createElement("b"), { textContent: s.label }));
+      if (s.args) li.append(Object.assign(document.createElement("i"), { textContent: s.args }));
+      li.append(Object.assign(document.createElement("span"), { textContent: s.desc }));
+      li.onmousedown = e => { e.preventDefault(); active = i; complete(); };
+      return li;
+    }));
+  }
+  function complete() {
+    const s = suggestions[active];
+    if (s?.fill) { cmdInput.value = s.fill; cmdError.textContent = ""; suggest(); }
+  }
+  function runCommand() {
+    const [head = "", ...args] = cmdInput.value.trim().split(/\s+/);
+    if (!head) return closeCommand();
+    let c = findCommand(head.toLowerCase());
+    if (/^\d+$/.test(head)) { c = findCommand("n"); args.unshift(head); }
+    c ||= suggestions[active]?.c;  // :col runs :colour, the highlighted match
+    try {
+      if (!c) fail(`There's no :${head} command`);
+      closeCommand();
+      c.run(args);
+    } catch (err) {
+      cmdEl.hidden = false; cmdInput.focus();
+      cmdError.textContent = err.message;
+      status();
+    }
+  }
+  cmdInput.oninput = () => { active = 0; cmdError.textContent = ""; suggest(); previewTraverse(); };
+  cmdInput.onkeydown = e => {
+    if (e.key === "Escape") { e.preventDefault(); closeCommand(); }
+    else if (e.key === "Enter") { e.preventDefault(); runCommand(); }
+    else if (e.key === "Tab") { e.preventDefault(); complete(); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const n = Math.min(8, suggestions.length);
+      if (n) { active = (active + (e.key === "ArrowDown" ? 1 : n - 1)) % n; suggest(); }
+    } else if (e.key === "Backspace" && !cmdInput.value) closeCommand();
+  };
+  cmdInput.onblur = () => setTimeout(() => { if (document.activeElement !== cmdInput) closeCommand(); });
+
+  // ---------- export / import the graph, for an LLM ----------
+  // Notes go by their numbers (not their ids) and links are [from, to] pairs of numbers, which an LLM handles well.
+  const ABOUT = "A whiteboard of Markdown notes and links between them. Edit it and send back the whole JSON, nothing else. " +
+    "Keep each note's n. Give a new note the next unused n; its x and y (pixels, right and down) are optional: without them it " +
+    "goes beside the first note it links to. colour is one of: " + Object.keys(TINTS).join(", ") + ". " +
+    "links are [from n, to n] arrows. Leave a note or link out to delete it.";
+  function exportGraph() {
+    const out = {
+      about: ABOUT,
+      notes: board.notes.map(n => ({ n: n.n, text: n.text, x: Math.round(n.x), y: Math.round(n.y), ...(n.tint ? { colour: n.tint } : {}) })),
+      links: board.edges.map(e => [byId(e[0]).n, byId(e[1]).n]),
+    };
+    const json = JSON.stringify(out, null, 1);
+    navigator.clipboard.writeText(json).then(() => flash("Board copied as JSON: paste it into your LLM"), () => {
+      // no clipboard (permission refused): download it instead
+      const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([json], { type: "application/json" })), download: "board.json" });
+      a.click(); URL.revokeObjectURL(a.href);
+      flash("Board downloaded as board.json");
+    });
+  }
+  const byId = id => board.notes.find(n => n.id === id);
+
+  // reads a pasted graph (code fences and chat around it are fine) and works out what it would change
+  function readGraph(text) {
+    const a = text.indexOf("{"), b = text.lastIndexOf("}");
+    if (a < 0 || b < a) throw new Error("Paste the JSON object, from { to }");
+    let g;
+    try { g = JSON.parse(text.slice(a, b + 1)); } catch (err) { throw new Error("That isn't valid JSON: " + err.message); }
+    if (!Array.isArray(g.notes)) throw new Error("It needs a notes list");
+    const seen = new Set(), num = v => Number.isFinite(v) ? v : undefined;
+    const notes = g.notes.map((m, i) => {
+      if (!Number.isInteger(m?.n) || m.n < 1) throw new Error(`Note ${i + 1} in the list needs a whole number n`);
+      if (seen.has(m.n)) throw new Error(`There are two notes numbered ${m.n}`);
+      seen.add(m.n);
+      if (m.colour !== undefined && !TINTS[m.colour]) throw new Error(`Note ${m.n}: colour must be one of ${Object.keys(TINTS).join(", ")}`);
+      return { n: m.n, text: typeof m.text === "string" ? m.text : "", x: num(m.x), y: num(m.y), colour: m.colour };
+    });
+    const links = [], linked = new Set();
+    for (const l of g.links || []) {
+      if (!Array.isArray(l) || !seen.has(l[0]) || !seen.has(l[1])) throw new Error(`The link ${JSON.stringify(l)} needs two note numbers from the list`);
+      if (l[0] === l[1] || linked.has(l[0] + ">" + l[1])) continue;
+      linked.add(l[0] + ">" + l[1]);
+      links.push([l[0], l[1]]);
+    }
+    const old = new Map(board.notes.map(n => [n.n, n]));
+    const oldLinks = new Set(board.edges.map(e => byId(e[0]).n + ">" + byId(e[1]).n));
+    const changed = notes.filter(m => {
+      const o = old.get(m.n);
+      return o && (o.text !== m.text || (m.x !== undefined && Math.round(o.x) !== Math.round(m.x)) || (m.y !== undefined && Math.round(o.y) !== Math.round(m.y))
+        || (m.colour !== undefined && (o.tint || "default") !== m.colour));
+    });
+    return {
+      notes, links,
+      added: notes.filter(m => !old.has(m.n)).length, changed: changed.length,
+      removed: board.notes.filter(n => !seen.has(n.n)).length,
+      linksAdded: [...linked].filter(k => !oldLinks.has(k)).length, linksRemoved: [...oldLinks].filter(k => !linked.has(k)).length,
+    };
+  }
+
+  function applyGraph(g) {
+    const old = new Map(board.notes.map(n => [n.n, n])), placed = [];
+    const notes = g.notes.map(m => {
+      const note = old.has(m.n) ? { ...old.get(m.n) } : { id: crypto.randomUUID(), n: m.n, w: SIZE, h: SIZE };
+      note.text = m.text;
+      if (m.x !== undefined) note.x = m.x;
+      if (m.y !== undefined) note.y = m.y;
+      if (m.colour !== undefined) note.tint = m.colour === "default" ? undefined : m.colour;
+      if (note.x !== undefined && note.y !== undefined) placed.push(note);
+      return note;
+    });
+    // new notes without a position: beside the first placed note they link to (or the middle of the screen),
+    // stepping down past any note already there
+    const byN = new Map(notes.map(n => [n.n, n])), c = toWorld({ clientX: innerWidth / 2, clientY: innerHeight / 2 });
+    const overlaps = (x, y) => placed.some(o => x < o.x + (o.w || SIZE) + 24 && o.x < x + SIZE + 24 && y < o.y + (o.h || SIZE) + 24 && o.y < y + SIZE + 24);
+    for (const note of notes) {
+      if (note.x !== undefined && note.y !== undefined) continue;
+      const l = g.links.find(l => l.includes(note.n) && placed.includes(byN.get(l[0] === note.n ? l[1] : l[0])));
+      const by = l && byN.get(l[0] === note.n ? l[1] : l[0]);
+      let x = by ? by.x + (by.w || SIZE) + 72 : c.x - SIZE / 2, y = by ? by.y : c.y - SIZE / 2;
+      for (let i = 0; i < 40 && overlaps(x, y); i++) y += SIZE / 2 + 24;
+      note.x ??= x; note.y ??= y;
+      placed.push(note);
+    }
+    // links that already existed keep any hand-placed ends
+    const edges = g.links.map(([a, b]) => {
+      const ia = byN.get(a).id, ib = byN.get(b).id, kept = board.edges.find(e => e[0] === ia && e[1] === ib);
+      if (!kept) fresh.add(ia + "|" + ib);
+      return kept || [ia, ib];
+    });
+    endTraverse();
+    board.notes = notes;
+    board.edges = edges;
+    render(); select(); save();
+    flash("Graph imported · ⌘Z to undo");
+  }
+
+  const graphEl = document.getElementById("graph"), graphText = document.getElementById("graph-text"), graphSummary = document.getElementById("graph-summary");
+  const graphApply = graphEl.querySelector(".apply");
+  let pendingGraph = null;
+  function openImport() {
+    openSettings(false); menu.hidden = true;
+    graphText.value = ""; pendingGraph = null; checkImport();
+    graphEl.showModal(); graphText.focus();
+  }
+  function checkImport() {
+    pendingGraph = null;
+    graphSummary.className = "";
+    graphSummary.replaceChildren();
+    if (!graphText.value.trim()) { graphApply.disabled = true; return; }
+    try {
+      const g = readGraph(graphText.value), parts = [];
+      const say = (count, what, warn) => count && parts.push(Object.assign(document.createElement("span"), { textContent: `${count} ${what}`, className: warn ? "warn" : "" }));
+      say(g.added, g.added === 1 ? "note added" : "notes added");
+      say(g.changed, g.changed === 1 ? "note changed" : "notes changed");
+      say(g.removed, g.removed === 1 ? "note removed" : "notes removed", true);
+      say(g.linksAdded, g.linksAdded === 1 ? "link added" : "links added");
+      say(g.linksRemoved, g.linksRemoved === 1 ? "link removed" : "links removed", true);
+      if (!parts.length) parts.push("No changes");
+      parts.forEach((p, i) => graphSummary.append(...(i ? [" · "] : []), p));
+      pendingGraph = parts[0] === "No changes" ? null : g;
+    } catch (err) {
+      graphSummary.className = "error";
+      graphSummary.textContent = err.message;
+    }
+    graphApply.disabled = !pendingGraph;
+  }
+  graphText.oninput = checkImport;
+  graphApply.onclick = () => { if (pendingGraph) { graphEl.close(); applyGraph(pendingGraph); } };
+  graphEl.onclick = e => { if (e.target === graphEl || e.target.closest(".close, .cancel")) graphEl.close(); };
+  document.getElementById("export-graph").onclick = exportGraph;
+  document.getElementById("import-graph").onclick = openImport;
+
+  for (const z of [.2, .3, .5, .7, 1, 1.4, 2, 3]) { const m = pattern("dots", z).size.match(/[\d.]+/g).map(Number); console.assert(m[2] >= 12 - 1e-9 && m[2] < 24 + 1e-9 && Math.abs(m[0] - 2 * m[2]) < 1e-9, "pattern spacing", z, m); }
+  fetch("/api/board").then(r => r.json()).then(d => {
+    board = d;
+    // number older notes that don't have one yet, in the order they were made (deleted notes leave a gap)
+    const unnumbered = board.notes.filter(n => !n.n);
+    for (const n of unnumbered) n.n = nextNum();
+    render(); applySettings();
+    if (unnumbered.length) save();
+    undoState.last = snapshot();  // undo history starts from the board as loaded
+  });
+  document.fonts.ready.then(drawEdges);  // note sizes change once the font arrives
+</script>
+</body>
+</html>

@@ -8,6 +8,16 @@ docker compose up -d --build
 
 Open http://localhost:8080. The board is saved to `data/board.json`. The container restarts with Docker, so it is always there.
 
+It needs no internet connection: the Markdown renderer ([marked](https://github.com/markedjs/marked), MIT) and the [Inter](https://github.com/rsms/inter) font (SIL Open Font License, see `vendor/Inter-LICENSE.txt`) are kept in `vendor/`.
+
+### As a Mac app
+
+```bash
+./mac/build.sh && cp -R mac/build/Board.app /Applications/
+```
+
+Board.app opens the same `data/board.json` in its own window, with no Docker needed: it runs `server.py` from this folder on a private localhost port and stops it when you quit. It reads `index.html` and `server.py` from here on every launch, so code changes only need a relaunch; rebuild if you move this folder or python3. With the app and the Docker page both open, the one you last clicked or typed in has the board; the other greys out ("In use in the Mac app") and stops saving, and clicking it takes the board back and reloads it with the latest changes.
+
 - **Double-click** empty space to create a note at the cursor (with a note selected, the new one gets an arrow from it), or click it → Create note. Notes are written in Markdown; `- [ ]` makes a tick box you can tick without editing.
 - **Double-click** a note, or select it and start typing, to edit it. Tab / Shift+Tab indents. Enter continues the list (Enter on an empty item ends it); Backspace removes the list marker, then one indent level. Click outside or press Esc to finish.
 - **Click** a note to select it; **Cmd/Shift+click** to select several (drag one to move them all). Esc deselects.
@@ -35,7 +45,7 @@ Each note shows a faint number in its top-right corner, in the order notes were 
 
 ## Power mode
 
-Switch on in ☰ → Mode (**V**), or with `:power`. A Helix-style status line slides in at the bottom left (NOR, INS, CMD, TRV). Single keys become commands, so only **↵** or **i** starts editing the selected note; **Esc** finishes and leaves it selected. Deleting a note goes back to the note you had selected before it.
+Switch on in ☰ → Mode (**V**), or with `:power`. A Helix-style status line slides in at the bottom left (NOR, INS, CMD, TRV). Single keys become commands, so only **↵** or **i** starts editing the selected note (new notes from `n`, `c` and `cc` are selected, not opened, so you can keep going: `5cc l` then `cc j`); **Esc** finishes and leaves it selected. Deleting a note goes back to the note you had selected before it.
 
 | Key | Does |
 | --- | --- |

@@ -5,9 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Board</title>
 <base target="_blank">
-<!-- shortcut: the markdown renderer and font load from a CDN, so offline notes show as plain text in the system font; vendor them into the image if that matters -->
-<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/inter@5/index.css">
+<script src="/vendor/marked.min.js"></script>
+<link rel="stylesheet" href="/vendor/inter.css">
 <style>
   :root {
     --ink: #2f3437; --ink-rgb: 47,52,55; --panel: #fff; --ring: rgba(15,15,15,.07); --shadow-rgb: 15,15,15;
@@ -21,8 +20,9 @@
     color: var(--ink); -webkit-font-smoothing: antialiased; transition: color .3s;
     font: 15px/1.55 "Inter Variable", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   }
-  #board { position: fixed; inset: 0; background-color: var(--panel); transition: background-color .3s; }  /* pattern is set in applyView */
+  #board { position: fixed; inset: 0; background-color: var(--panel); transition: background-color .3s; -webkit-user-select: none; user-select: none; }  /* dragging edges or the board never selects the page; the pattern is drawn in drawGrid */
   #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  #grid { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 
   #edges { position: absolute; width: 1px; height: 1px; overflow: visible; }
   #edges path { fill: none; stroke-linecap: round; }
@@ -190,6 +190,17 @@
   #graph .apply:disabled { opacity: .35; cursor: default; }
   #graph button:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.5); outline-offset: 2px; }
   @keyframes fadein { from { opacity: 0; } }
+  #away {
+    position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; cursor: pointer;
+    background: rgba(var(--ink-rgb),.05); backdrop-filter: grayscale(1) blur(1.5px); -webkit-backdrop-filter: grayscale(1) blur(1.5px); animation: fadein .25s;
+  }
+  #away[hidden] { display: none; }
+  #away div {
+    display: grid; gap: 3px; padding: 14px 20px; border-radius: 10px; background: var(--panel); text-align: center; font-size: 13px;
+    box-shadow: var(--ring) 0 0 0 1px, rgba(var(--shadow-rgb),.1) 0 5px 10px, rgba(var(--shadow-rgb),.2) 0 15px 40px;
+  }
+  #away b { font-size: 14px; font-weight: 600; }
+  #away span { color: rgba(var(--ink-rgb),.55); }
   #confirm .body { padding: 22px 20px 18px; text-align: center; }
   #confirm h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
   #confirm p { margin: 0 0 18px; font-size: 13px; color: rgba(var(--ink-rgb),.6); }
@@ -259,6 +270,7 @@
   .tile:focus-visible, .segmented button:focus-visible { outline: 2px solid rgba(var(--ink-rgb),.4); outline-offset: 2px; }
 
   /* ---------- power mode ---------- */
+  .app #cmd { top: 38px; }  /* the Mac app's top strip moves the window */
   #cmd {
     position: fixed; top: 18px; left: 50%; translate: -50% 0; width: min(540px, calc(100vw - 40px)); z-index: 4;
     background: var(--panel); border-radius: 12px; overflow: hidden;
@@ -312,9 +324,10 @@
 </style>
 </head>
 <body>
-<div id="board"><div id="world"><svg id="edges"><g id="preview" display="none"></g></svg><svg id="handles"></svg></div></div>
+<div id="board"><canvas id="grid"></canvas><div id="world"><svg id="edges"><g id="preview" display="none"></g></svg><svg id="handles"></svg></div></div>
 <div id="menu" role="menu" hidden></div>
 <div id="cmd" hidden><div class="bar"><span class="colon">:</span><input id="cmd-input" autocomplete="off" spellcheck="false" aria-label="Command" aria-controls="cmd-list"></div><div id="cmd-error" role="alert"></div><ul id="cmd-list" role="listbox"></ul></div>
+<div id="away" role="button" tabindex="-1" hidden><div><b></b><span>Click to use it here</span></div></div>
 <div id="status" aria-live="polite"><span class="mode">NOR</span><span class="info"></span></div>
 <button id="settings-btn" aria-label="Board settings" title="Board settings  M" aria-expanded="false" aria-controls="settings"><i></i><i></i><i></i></button>
 <div id="settings" role="dialog" aria-label="Board settings">
@@ -395,7 +408,12 @@
   } });
   const toHtml = text => window.marked ? marked.parse(text) : escape(text);
 
-  const send = () => { saveTimer = null; fetch("/api/board", { method: "PUT", body: JSON.stringify(board), keepalive: true }); };
+  const send = () => {
+    saveTimer = null;
+    if (away) return;
+    fetch("/api/board", { method: "PUT", body: JSON.stringify(board), keepalive: true, headers: { "X-Window": me } })
+      .then(r => r.status === 409 && checkAway(), () => {});  // refused: another window has the board, so grey out now
+  };
   const persist = () => { clearTimeout(saveTimer); saveTimer = setTimeout(send, 300); };
   const save = () => { record(); persist(); };
 
@@ -426,6 +444,36 @@
     flash(redo ? "Redone" : "Undone");
   }
   addEventListener("pagehide", () => saveTimer && send());
+  addEventListener("blur", () => saveTimer && send());  // switching windows: save now, so the other one loads the latest
+
+  // ---------- one window at a time ----------
+  // The Docker page and the Mac app share data/board.json, so the window you last clicked or typed in takes the board
+  // (data/active.json); any other greys out and stops saving, and taking it back reloads it to pick up the other's edits.
+  const me = crypto.randomUUID(), where = /BoardApp/.test(navigator.userAgent) ? "app" : "browser", awayEl = document.getElementById("away");
+  let away = false, mine = false, claiming = null;
+  document.body.classList.toggle("app", where === "app");
+  function claim() {
+    if (mine) return;
+    mine = true;
+    claiming = fetch("/api/active", { method: "PUT", body: JSON.stringify({ id: me, where }) })
+      .then(() => { claiming = null; if (away) location.reload(); }, () => { claiming = null; mine = false; });
+  }
+  async function checkAway() {
+    if (claiming) return;  // an answer from before our claim landed would look like someone else's
+    const a = await fetch("/api/active").then(r => r.json()).catch(() => null);
+    if (claiming || !a?.id || a.id === me || away) return;
+    away = true; mine = false;
+    clearTimeout(saveTimer); saveTimer = null;
+    document.activeElement?.blur();
+    awayEl.querySelector("b").textContent = "In use in " + (a.where === "app" ? where === "app" ? "another Board window" : "the Mac app" : where === "browser" ? "another browser tab" : "the browser");
+    awayEl.hidden = false;
+  }
+  addEventListener("keydown", e => { if (away) { e.preventDefault(); e.stopImmediatePropagation(); claim(); } }, true);  // no key acts on a stale board
+  addEventListener("pointerdown", () => claim(), true);
+  addEventListener("focus", () => claim());
+  awayEl.onclick = () => claim();
+  setInterval(checkAway, 1000);
+  claim();
 
   const toWorld = e => ({ x: (e.clientX - board.view.x) / board.view.z, y: (e.clientY - board.view.y) / board.view.z });
   const rectOf = el => ({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight });
@@ -458,12 +506,38 @@
     return { image: `${layer(alpha)}, ${layer(alpha * f)}`, size: sizes.join(", "), off: name === "dots" ? 1.5 : 0 };
   }
   function applyView() {
-    const { x, y, z } = board.view, pt = pattern(settings().pattern, z);
+    const { x, y, z } = board.view;
     world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
-    boardEl.style.backgroundImage = pt.image;
-    boardEl.style.backgroundSize = pt.size;
-    boardEl.style.backgroundPosition = `${x - pt.off}px ${y - pt.off}px`;
+    drawGrid();
   }
+  // The board's pattern, drawn on a canvas rather than as a CSS background: Safari (and so the Mac app) rounds
+  // background tiles to whole pixels, which made the dots jitter while zooming. Same layers as pattern() above.
+  const grid = document.getElementById("grid"), gctx = grid.getContext("2d");
+  function drawGrid() {
+    const { x, y, z } = board.view, name = settings().pattern, r = devicePixelRatio || 1, w = innerWidth, h = innerHeight;
+    if (grid.width !== Math.round(w * r) || grid.height !== Math.round(h * r)) { grid.width = Math.round(w * r); grid.height = Math.round(h * r); }
+    gctx.setTransform(r, 0, 0, r, 0, 0);
+    gctx.clearRect(0, 0, w, h);
+    if (name !== "dots" && name !== "squares") return;
+    const d = dark(), s = 24 * z / 2 ** Math.floor(Math.log2(2 * z)), f = s / 12 - 1;  // s: fine spacing on screen, 12..24; f: its fade-in
+    const alpha = name === "dots" ? (d ? .17 : .21) : (d ? .07 : .1);
+    gctx.fillStyle = d ? "#fff" : "rgb(47,52,55)";
+    for (const [step, a] of [[2 * s, alpha], [s, alpha * f]]) {
+      if (a < .004) continue;
+      const x0 = (x % step + step) % step, y0 = (y % step + step) % step;
+      gctx.globalAlpha = a;
+      gctx.beginPath();
+      if (name === "dots") {
+        for (let px = x0; px < w + 2; px += step) for (let py = y0; py < h + 2; py += step) { gctx.moveTo(px + 1.2, py); gctx.arc(px, py, 1.2, 0, 2 * Math.PI); }
+      } else {
+        for (let px = x0; px < w; px += step) gctx.rect(px, 0, 1, h);
+        for (let py = y0; py < h; py += step) gctx.rect(0, py, w, 1);
+      }
+      gctx.fill();
+    }
+    gctx.globalAlpha = 1;
+  }
+  addEventListener("resize", drawGrid);
 
   // select some notes (by id) or some edges; selecting one kind clears the other
   function select(ids = [], edges = []) {
@@ -952,7 +1026,7 @@
     board.notes.push(note);
     for (const id of from) if (els[id]) { board.edges.push([id, note.id]); fresh.add(id + "|" + note.id); }
     render(); save();
-    edit(note);
+    power() ? select([note.id]) : edit(note);  // power mode: ↵ opens it, so 5cc l straight after doesn't type into it
     return note;
   }
 
@@ -1080,11 +1154,14 @@
       if (pending) { pending = null; return status(); }  // Esc cancels a pending s / c / cc and keeps the note selected
       return traverse ? endTraverse() : select();
     }
+    clearTimeout(menuTimer);  // a key right after clicking empty space: no "Create note" menu popping up over it
     if (typing()) return;
     const k = keyName(e);
-    if (!menu.hidden) {  // an open menu takes its own keys; Enter, Space and arrows stay with its buttons
+    if (!menu.hidden) {  // an open menu takes its own keys; Enter, Space, Tab and arrows stay with its buttons
       if (press(menu, k)) return e.preventDefault();
-      if (!e.metaKey && !e.ctrlKey) return;
+      if (/^(Enter| |Tab|Arrow.*|Shift|Meta|Control|Alt)$/.test(e.key)) return;
+      menu.hidden = true;  // any other key closes it and does what it normally does
+      document.activeElement.blur();
     }
     if (settingsEl.classList.contains("open") && panelKey(k)) return e.preventDefault();
     if (traverse && traverseKey(e)) return e.preventDefault();
